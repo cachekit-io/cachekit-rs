@@ -754,6 +754,9 @@ cachekit-rs/
 
 ## Documentation
 
+> [!NOTE]
+> docs.cachekit.io is not live yet, so the site links below do not resolve. Until it is, use this README and the [API reference on docs.rs](https://docs.rs/cachekit-rs).
+
 - [Rust Quickstart](https://docs.cachekit.io/rust/quickstart/)
 - [Backends Reference](https://docs.cachekit.io/rust/reference/backends/)
 - [Builder Reference](https://docs.cachekit.io/rust/reference/builder/)
