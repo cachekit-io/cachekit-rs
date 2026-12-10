@@ -9,7 +9,7 @@
 Caching for Rust — dual-layer L1/L2, zero-knowledge encryption, multi-backend.
 
 > [!NOTE]
-> **Status: beta** — CacheKit is in closed beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases.
+> **Status: beta** — This SDK is open source and in beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases. CacheKit Cloud, the hosted service, is in closed beta: sign-up is by waitlist at [dash.cachekit.io](https://dash.cachekit.io).
 
 ## Requirements
 
