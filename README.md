@@ -6,7 +6,7 @@
 [msrv-badge]: https://img.shields.io/badge/MSRV-1.91-blue.svg
 [msrv-release]: https://blog.rust-lang.org/2025/10/30/Rust-1.91.0/
 
-Caching for Rust — dual-layer L1/L2, zero-knowledge encryption, multi-backend.
+Caching for Python, TypeScript and Rust, with opt-in zero-knowledge encryption, circuit breakers and stampede protection.
 
 > [!NOTE]
 > **Status: beta** — This SDK is open source and in beta ahead of 1.0. APIs are stabilising; minor breaking changes may still occur between 0.x releases. CacheKit Cloud, the hosted service, is in closed beta: sign-up is by waitlist at [dash.cachekit.io](https://dash.cachekit.io).
