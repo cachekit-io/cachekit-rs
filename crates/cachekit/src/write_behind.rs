@@ -12,7 +12,6 @@
 //! may never be driven again, and the key's next `delete` would then wait
 //! forever; there the write stays on the caller's path.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -20,6 +19,7 @@ use bytes::Bytes;
 use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::client::CacheKit;
+use crate::error::{BackendError, CachekitError};
 use crate::flight::{MutationGuard, MutationMap, SingleFlight};
 
 /// Most writes one client and its clones keep pending (cachekit-py's bound).
@@ -28,22 +28,33 @@ const MAX_PENDING: usize = 64;
 /// Most payload bytes those writes hold (cachekit-py's bound).
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
-/// A client's pending writes. Lives in the [`MutationMap`]
+/// A client's pending writes, `(count, bytes)`. Lives in the [`MutationMap`]
 /// its clones share, so a client that never opts in pays no allocation and no
 /// field for it. A write that does not fit never waits for room: it goes out on
 /// the caller's path.
 #[derive(Default)]
-pub(crate) struct PendingWrites {
-    /// `(count, bytes)`.
-    totals: Mutex<(usize, usize)>,
-    /// See [`CacheKit::__assume_driven_runtime`].
-    pub(crate) assume_driven: AtomicBool,
-}
+pub(crate) struct PendingWrites(Mutex<(usize, usize)>);
 
 impl PendingWrites {
     fn totals(&self) -> MutexGuard<'_, (usize, usize)> {
-        self.totals.lock().unwrap_or_else(PoisonError::into_inner)
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether `runtime` runs its tasks with nobody blocking on it.
+fn driven_after_return(runtime: &Handle) -> bool {
+    #[cfg(test)]
+    if ASSUME_DRIVEN.get() {
+        return true;
+    }
+    runtime.runtime_flavor() == RuntimeFlavor::MultiThread
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Set by a test that keeps driving its own current_thread runtime: tokio's
+    /// paused clock has no other kind.
+    pub(crate) static ASSUME_DRIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A write's place among the [`PendingWrites`], given back on drop, and the
@@ -59,9 +70,7 @@ impl Slot {
     /// or no runtime is sure to drive the write after the caller returns.
     pub(crate) fn reserve(map: &Arc<MutationMap>, len: usize) -> Option<Self> {
         let runtime = Handle::try_current().ok()?;
-        if runtime.runtime_flavor() != RuntimeFlavor::MultiThread
-            && !map.writes.assume_driven.load(Ordering::Relaxed)
-        {
+        if !driven_after_return(&runtime) {
             return None;
         }
         let mut totals = map.writes.totals();
@@ -93,15 +102,17 @@ impl Drop for Slot {
 struct Unlanded {
     client: CacheKit,
     full_key: String,
-    landed: bool,
+    /// Why the fill is not in L2; `None` once it is.
+    unlanded: Option<CachekitError>,
     _mutation: MutationGuard,
     _slot: Slot,
 }
 
 impl Drop for Unlanded {
     fn drop(&mut self) {
-        if !self.landed {
+        if let Some(err) = &self.unlanded {
             self.client.l1_delete(&self.full_key);
+            crate::metrics::__trace_store_error(&self.full_key, err);
         }
     }
 }
@@ -111,7 +122,7 @@ impl Drop for Unlanded {
 pub(crate) fn spawn(
     client: &CacheKit,
     full_key: String,
-    (bytes, l1_bytes): (Bytes, Option<Bytes>),
+    bytes: Bytes,
     ttl: Duration,
     mutation: MutationGuard,
     slot: Slot,
@@ -122,19 +133,17 @@ pub(crate) fn spawn(
     let mut fill = Unlanded {
         client: client.clone(),
         full_key,
-        landed: false,
+        // Stands if the task is dropped before the write settles.
+        unlanded: Some(BackendError::transient("background write cancelled").into()),
         _mutation: mutation,
         _slot: slot,
     };
     let task = async move {
-        match fill
+        fill.unlanded = fill
             .client
-            .send_fill(&fill.full_key, bytes, l1_bytes, ttl)
+            .send_fill(&fill.full_key, bytes, ttl)
             .await
-        {
-            Ok(()) => fill.landed = true,
-            Err(err) => crate::metrics::__trace_store_error(&fill.full_key, &err),
-        }
+            .err();
         // The next same-key operation need not wait for the unlock.
         drop(fill);
         if let Some(unlock) = unlock {

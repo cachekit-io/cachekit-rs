@@ -408,7 +408,8 @@ With SWR (default when `l1` is on, native targets), an L1 entry has two phases
 before it disappears: *fresh* until `swr_threshold_ratio` of its TTL has
 elapsed, then *stale* until hard expiry. A `#[cachekit]`-wrapped call that
 hits a stale entry returns it **immediately** — no caller ever blocks on a
-merely-stale value — while at most one background task re-executes the
+merely-stale value, unless an earlier write or delete of that key through the
+same client is still pending — while at most one background task re-executes the
 function. If the same-key mutation token is still current, the task rewrites
 both cache layers and renews L1 hard expiry with the full write-path TTL; if a
 newer `set()` or `delete()` landed through the same client (or one of its

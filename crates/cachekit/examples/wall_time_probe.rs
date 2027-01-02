@@ -54,7 +54,8 @@
 //! returns before its PUT lands (`write_behind = true`, labelled
 //! `macro-cold-miss-behind`; default `off,off`). Write-behind needs an L1, so
 //! once either slot is on, both slots' clients get one; every key is fresh, so
-//! no call is an L1 hit. The PUT and unlock are waited for off the clock, and a
+//! no call is an L1 hit, and the probe runs on a multi_thread runtime, the only
+//! kind a write goes behind on. The PUT and unlock are waited for off the clock, and a
 //! macro row's `l2_visible_ms` is when the PUT completed, from the call's start.
 //!
 //! `--versions A,B --override-worker NAME` compares two server versions instead
@@ -891,8 +892,6 @@ fn build_arm(
     // retries. Write-behind needs an L1; its cold misses use only fresh keys.
     let builder = CacheKit::builder().backend(backend);
     let cache = if miss.l1 { builder } else { builder.no_l1() }.build()?;
-    // `main` drives its current_thread runtime for the whole run.
-    cache.__assume_driven_runtime();
     Ok(Arm {
         kind,
         slot,
@@ -1614,10 +1613,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    // Write-behind goes behind only on a multi_thread runtime. Every other
+    // regime keeps the current_thread one its earlier runs were measured on.
+    let mut builder = if args.macro_behind == [false, false] {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let rt = match builder.enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("wall_time_probe: tokio runtime: {e}");

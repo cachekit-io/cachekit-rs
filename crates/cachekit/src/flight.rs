@@ -44,8 +44,9 @@
 //! queued behind another holder never contests the lease. Its
 //! stale-while-revalidate refresh still takes both locks.
 //!
-//! With `#[cachekit(write_behind = true)]` a cold miss returns once its value
-//! is in L1, and one spawned task sends the backend write, then the unlock. The
+//! With `#[cachekit(write_behind = true)]`, on a `multi_thread` tokio runtime
+//! and with an L1 that holds the value, a cold miss returns once its value is
+//! in L1, and one spawned task sends the backend write, then the unlock. The
 //! task holds the distributed lock until the write settles, so another process
 //! polling for the fill still finds it before the lock frees; a failed write
 //! unlocks too. The in-process lock frees at return, so local followers read

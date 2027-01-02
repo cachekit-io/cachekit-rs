@@ -1146,7 +1146,7 @@ impl CacheKit {
                 crate::write_behind::spawn(
                     self,
                     full_key.into_owned(),
-                    (bytes, l1_bytes),
+                    bytes,
                     ttl,
                     mutation,
                     slot,
@@ -1179,20 +1179,6 @@ impl CacheKit {
     fn l1_hold(&self, full_key: &str, bytes: Option<&Bytes>, ttl: Duration) -> bool {
         self.l1_set(full_key, bytes.cloned(), ttl, None);
         self.l1.as_ref().is_some_and(|l1| l1.contains(full_key))
-    }
-
-    /// Let `write_behind` fills of this client and its clones go behind on a
-    /// `current_thread` runtime too. The caller vouches that it keeps driving
-    /// that runtime: if it stops, a `delete` of a key with a write pending
-    /// waits for good. For harnesses that need tokio's paused clock, which only
-    /// a `current_thread` runtime has; not public API.
-    #[doc(hidden)]
-    pub fn __assume_driven_runtime(&self) {
-        #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
-        self.mutations
-            .writes
-            .assume_driven
-            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Without `l1`, under `unsync` and on wasm32 there is no mutation guard,
@@ -1255,15 +1241,14 @@ impl CacheKit {
         &self,
         full_key: &str,
         bytes: Bytes,
-        l1_bytes: Option<Bytes>,
         ttl: Duration,
     ) -> Result<(), CachekitError> {
-        let write_bound = self.write_fill(full_key, bytes, ttl).await?;
+        let write_bound = self.write_fill(full_key, bytes.clone(), ttl).await?;
         if write_bound
             .and_then(|bound| bound.fresh_for)
             .is_some_and(|fresh_for| fresh_for < ttl)
         {
-            self.l1_set(full_key, l1_bytes, ttl, write_bound);
+            self.l1_set(full_key, Some(bytes), ttl, write_bound);
         }
         crate::metrics::trace_write(full_key, ttl);
         Ok(())
