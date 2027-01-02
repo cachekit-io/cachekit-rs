@@ -290,6 +290,10 @@ pub struct CacheKit {
     #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
     mutations: SharedMutations,
 
+    /// Bounds the writes `#[cachekit(write_behind = true)]` leaves pending.
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    writes: crate::write_behind::WriteQueue,
+
     #[cfg(feature = "l1")]
     pub(crate) l1: Option<crate::l1::L1Cache>,
 
@@ -522,7 +526,7 @@ impl CacheKit {
 
     /// Invalidate L1 entry.
     #[cfg(feature = "l1")]
-    fn l1_delete(&self, full_key: &str) {
+    pub(crate) fn l1_delete(&self, full_key: &str) {
         if let Some(ref l1) = self.l1 {
             l1.delete(full_key);
         }
@@ -1101,6 +1105,150 @@ impl CacheKit {
         }
         let bytes = serializer::serialize(value)?;
         self.complete_swr_bytes(key, bytes, ttl, token).await
+    }
+
+    /// Store a `#[cachekit(write_behind = true)]` cold miss's value, then
+    /// release its flight. Returns once the value is in L1, with the L2 write
+    /// and the unlock left to a spawned task ([`crate::write_behind`]).
+    ///
+    /// Without an L1 there is no mutation guard to order a later delete after
+    /// the write, and without a tokio runtime nothing would send it. In both
+    /// cases, and when the queue is full, the write stays on the caller's path,
+    /// as without the option. So does an unlock after a failed store. A failed
+    /// store is traced, never returned. Macro plumbing for `#[cachekit]`; not
+    /// public API.
+    #[doc(hidden)]
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    pub async fn __store_behind<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+        flight: crate::flight::SingleFlight,
+    ) {
+        let (full_key, bytes) = match self.encode_fill(key, value, ttl) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                crate::metrics::__trace_store_error(key, &err);
+                flight.release().await;
+                return;
+            }
+        };
+        let mutation = self.lock_l1_mutation(&full_key).await;
+        // Invalidate older refresh tokens first, as `set_with_ttl` does.
+        if let Some(ref mutation) = mutation {
+            mutation.advance();
+        }
+        let slot = mutation
+            .as_ref()
+            .and_then(|_| self.writes.reserve(bytes.len()));
+        let (bytes, l1_bytes) = self.share_with_l1(bytes);
+
+        let mutation = match (slot, mutation) {
+            (Some(slot), Some(mutation)) => {
+                self.l1_set(&full_key, l1_bytes.clone(), ttl, None);
+                crate::write_behind::spawn(
+                    self,
+                    full_key.into_owned(),
+                    (bytes, l1_bytes),
+                    ttl,
+                    mutation,
+                    slot,
+                    flight,
+                );
+                return;
+            }
+            (_, mutation) => mutation,
+        };
+
+        let stored = self.write_fill(&full_key, bytes, ttl).await;
+        match stored {
+            Ok(write_bound) => {
+                self.l1_set(&full_key, l1_bytes, ttl, write_bound);
+                drop(mutation);
+                crate::metrics::trace_write(&full_key, ttl);
+                flight.__release_detached().await;
+            }
+            Err(err) => {
+                drop(mutation);
+                crate::metrics::__trace_store_error(&full_key, &err);
+                flight.release().await;
+            }
+        }
+    }
+
+    /// Without `l1`, under `unsync` and on wasm32 there is no mutation guard,
+    /// so the write stays on the caller's path, as without the option.
+    #[doc(hidden)]
+    #[cfg(not(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32"))))]
+    pub async fn __store_behind<T: Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+        flight: crate::flight::SingleFlight,
+    ) {
+        match self.set_with_ttl(key, value, ttl).await {
+            Ok(()) => flight.__release_detached().await,
+            Err(err) => {
+                crate::metrics::__trace_store_error(key, &err);
+                flight.release().await;
+            }
+        }
+    }
+
+    /// The storage key and the bytes to store for a write-behind fill, checked
+    /// as [`Self::set_with_ttl`] checks them: ciphertext on a client with
+    /// encryption configured.
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    fn encode_fill<'k, T: Serialize>(
+        &self,
+        key: &'k str,
+        value: &T,
+        ttl: Duration,
+    ) -> Result<(Cow<'k, str>, Vec<u8>), CachekitError> {
+        Self::validate_ttl(ttl)?;
+        #[cfg(feature = "encryption")]
+        if let Some(secure) = self.encrypting() {
+            let (full_key, ciphertext) = secure.seal(key, value)?;
+            self.check_payload_size(ciphertext.len())?;
+            return Ok((full_key, ciphertext));
+        }
+        let bytes = serializer::serialize(value)?;
+        self.check_payload_size(bytes.len())?;
+        Ok((self.resolve_key(key)?, bytes))
+    }
+
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    async fn write_fill(
+        &self,
+        full_key: &str,
+        bytes: Bytes,
+        ttl: Duration,
+    ) -> Result<Option<crate::backend::WriteBound>, CachekitError> {
+        Ok(write_backend!(self, full_key, bytes, ttl))
+    }
+
+    /// Send a write-behind fill, already in L1, to the backend. The L1 copy
+    /// expires `ttl` after it was inserted, before this write, so only a
+    /// shorter bound from the store changes it.
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    pub(crate) async fn send_fill(
+        &self,
+        full_key: &str,
+        bytes: Bytes,
+        l1_bytes: Option<Bytes>,
+        ttl: Duration,
+    ) -> Result<(), CachekitError> {
+        let write_bound = self.write_fill(full_key, bytes, ttl).await?;
+        if write_bound
+            .and_then(|bound| bound.fresh_for)
+            .is_some_and(|fresh_for| fresh_for < ttl)
+        {
+            self.l1_set(full_key, l1_bytes, ttl, write_bound);
+        }
+        crate::metrics::trace_write(full_key, ttl);
+        Ok(())
     }
 
     /// Delete `key` and return `true` if it existed.
@@ -2242,6 +2390,9 @@ impl CacheKitBuilder {
 
             #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
             mutations: SharedMutations::default(),
+
+            #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+            writes: crate::write_behind::WriteQueue::default(),
 
             #[cfg(feature = "l1")]
             l1,

@@ -8,8 +8,10 @@
 //!   cargo test --test fill_lock_timing_tests --no-default-features --features reliability,macros
 //!   cargo test --test fill_lock_timing_tests --no-default-features --features reliability,macros,unsync
 //!
+//!   cargo test --test fill_lock_timing_tests --no-default-features --features reliability,l1,macros,unsync
+//!
 //! The first build releases a stored fill's lock without waiting for the
-//! unlock; the other two keep the unlock on the caller's path.
+//! unlock; the others keep the unlock on the caller's path.
 
 #![cfg(all(
     feature = "macros",
@@ -26,11 +28,11 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::time::Instant;
 
-use cachekit::backend::{Backend, Freshness, GetOrLock, HealthStatus, LockableBackend};
+use cachekit::backend::{Backend, Freshness, GetOrLock, HealthStatus, LockableBackend, WriteBound};
 use cachekit::client::SharedBackend;
 use cachekit::error::{BackendError, BackendErrorKind};
 use cachekit::interop::{interop_key, serialize_value, InteropValue};
-use cachekit::{cachekit, CacheKit, CachekitError};
+use cachekit::{cachekit, CacheKit, CacheKitBuilder, CachekitError};
 
 /// The build releases a stored fill's lock without waiting for the unlock.
 const DETACHED: bool = cfg!(all(feature = "l1", not(feature = "unsync")));
@@ -79,6 +81,8 @@ struct Timed {
     /// Reads and locks in one round trip (`get_or_lock`, a GET's latency),
     /// as a single-node Redis does.
     combines: bool,
+    /// The store's bound on the writer's L1 copy, reported on every SET.
+    fresh_for: Option<Duration>,
 }
 
 impl Timed {
@@ -90,6 +94,7 @@ impl Timed {
             hang_after_gets: None,
             instant: false,
             combines: false,
+            fresh_for: None,
         }
     }
 
@@ -101,14 +106,15 @@ impl Timed {
     }
 
     fn client(&self) -> CacheKit {
+        self.builder().build().expect("client builds")
+    }
+
+    fn builder(&self) -> CacheKitBuilder {
         #[cfg(not(feature = "unsync"))]
         let shared: SharedBackend = Arc::new(self.clone());
         #[cfg(feature = "unsync")]
         let shared: SharedBackend = std::rc::Rc::new(self.clone());
-        CacheKit::builder()
-            .backend(shared)
-            .build()
-            .expect("client builds")
+        CacheKit::builder().backend(shared)
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -185,8 +191,27 @@ impl Backend for Timed {
         Ok(())
     }
 
+    async fn set_bytes_with_freshness(
+        &self,
+        key: &str,
+        value: bytes::Bytes,
+        ttl: Option<Duration>,
+    ) -> Result<Option<WriteBound>, BackendError> {
+        self.set(key, value.to_vec(), ttl).await?;
+        Ok(Some(WriteBound {
+            received: std::time::Instant::now(),
+            fresh_for: self.fresh_for,
+        }))
+    }
+
+    fn __reports_write_bound(&self) -> bool {
+        self.fresh_for.is_some()
+    }
+
     async fn delete(&self, key: &str) -> Result<bool, BackendError> {
-        Ok(self.st().store.remove(key).is_some())
+        let mut st = self.st();
+        st.ops.push(("delete", Instant::now()));
+        Ok(st.store.remove(key).is_some())
     }
 
     async fn exists(&self, key: &str) -> Result<bool, BackendError> {
@@ -1077,4 +1102,391 @@ fn dropped_per_call_runtimes_release_their_file_descriptors() {
     // The count is process-wide and other tests run in parallel; the leak
     // this guards against held about 180 fds per 100 calls.
     assert!(after < before + 100, "fds retained: {before} -> {after}");
+}
+
+// ── write_behind = true: the SET leaves the caller's path ────────────────────
+
+thread_local! {
+    /// How many times a write-behind body ran on this test's thread.
+    static BEHIND_RUNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// `fill` with write-behind, under the same key.
+#[cachekit(client = cache, ttl = 600, interop = "fill", namespace = "timing", write_behind = true)]
+async fn fill_behind(cache: &CacheKit, id: u64) -> Result<u64, CachekitError> {
+    BEHIND_RUNS.set(BEHIND_RUNS.get() + 1);
+    tokio::time::sleep(ms(ORIGIN)).await;
+    Ok(id * 10)
+}
+
+/// [`fill_behind`] without the distributed fill lock.
+#[cachekit(
+    client = cache,
+    ttl = 600,
+    interop = "fill",
+    namespace = "timing",
+    distributed_lock = false,
+    write_behind = true
+)]
+async fn fill_behind_unlocked(cache: &CacheKit, id: u64) -> Result<u64, CachekitError> {
+    tokio::time::sleep(ms(ORIGIN)).await;
+    Ok(id * 10)
+}
+
+/// The caller's wait for one cold miss of `call` on a fresh backend, and the
+/// calls it waited for. Then asserts the fill reached L2, its SET was sent
+/// once, and any unlock followed it.
+async fn caller_wait<F: AsyncFn(&CacheKit) -> u64>(
+    l1: bool,
+    call: F,
+    id: u64,
+) -> (u64, Vec<&'static str>) {
+    let backend = Timed::new();
+    let builder = backend.builder();
+    let cache = if l1 { builder } else { builder.no_l1() }
+        .build()
+        .expect("client builds");
+    let t0 = Instant::now();
+    assert_eq!(call(&cache).await, id * 10);
+    let wait = (since(t0), backend.ops_by(Instant::now()));
+
+    tokio::time::sleep(ms(SET + UNLOCK + 1)).await;
+    assert!(backend.st().store.contains_key(&fill_key(id)), "L2 filled");
+    let sent = backend.ops_by(Instant::now());
+    let at = |op| sent.iter().position(|o| *o == op);
+    assert_eq!(backend.count(&["set"]), 1, "{sent:?}");
+    assert!(at("unlock").is_none_or(|u| Some(u) > at("set")), "{sent:?}");
+    assert_eq!(backend.count(&["lock"]), backend.count(&["unlock"]));
+    wait
+}
+
+/// The opt-in takes exactly one SET off the caller's path where a mutation
+/// guard exists, and changes nothing where none does: `no_l1()` here, and no
+/// `l1` feature or `unsync` in the other builds.
+#[tokio::test(start_paused = true)]
+async fn write_behind_saves_exactly_the_set_where_a_guard_exists() {
+    for l1 in [true, false] {
+        let sync = caller_wait(l1, async |c: &CacheKit| fill(c, 40).await.unwrap(), 40).await;
+        let behind = caller_wait(
+            l1,
+            async |c: &CacheKit| fill_behind(c, 40).await.unwrap(),
+            40,
+        )
+        .await;
+        println!("locked leader, L1 {l1}: {sync:?} -> write-behind {behind:?}");
+        if l1 && DETACHED {
+            assert_eq!(behind, (sync.0 - SET, vec!["get", "lock"]));
+        } else {
+            assert_eq!(behind, sync);
+        }
+
+        let sync = caller_wait(
+            l1,
+            async |c: &CacheKit| fill_unlocked(c, 41).await.unwrap(),
+            41,
+        )
+        .await;
+        let behind = caller_wait(
+            l1,
+            async |c: &CacheKit| fill_behind_unlocked(c, 41).await.unwrap(),
+            41,
+        )
+        .await;
+        println!("unlocked leader, L1 {l1}: {sync:?} -> write-behind {behind:?}");
+        if l1 && DETACHED {
+            assert_eq!(behind, (sync.0 - SET, vec!["get"]));
+        } else {
+            assert_eq!(behind, sync);
+        }
+    }
+}
+
+/// A secure fill goes behind too, and both layers hold ciphertext.
+#[cfg(feature = "encryption")]
+#[tokio::test(start_paused = true)]
+async fn secure_write_behind_saves_the_set_and_stores_ciphertext() {
+    #[cachekit(
+        client = cache,
+        ttl = 600,
+        interop = "sealed_behind",
+        namespace = "timing",
+        secure,
+        write_behind = true
+    )]
+    async fn sealed(cache: &CacheKit, text: &str) -> Result<String, CachekitError> {
+        Ok(text.to_owned())
+    }
+    let backend = Timed::new();
+    let cache = backend
+        .builder()
+        .encryption_from_bytes(&[7u8; 32], "default")
+        .expect("encryption configures")
+        .build()
+        .expect("client builds");
+    let t0 = Instant::now();
+    assert_eq!(sealed(&cache, "plaintext").await.unwrap(), "plaintext");
+    let inline = if DETACHED { 0 } else { SET + UNLOCK };
+    assert_eq!(since(t0), GET + LOCK + inline);
+    assert_eq!(sealed(&cache, "plaintext").await.unwrap(), "plaintext");
+
+    tokio::time::sleep(ms(SET + 1)).await;
+    let key = interop_key(
+        "timing",
+        "sealed_behind",
+        &[InteropValue::from("plaintext")],
+    )
+    .unwrap();
+    let stored = backend.st().store.get(&key).cloned().expect("L2 filled");
+    assert!(!stored.windows(9).any(|w| w == b"plaintext"));
+}
+
+/// An `Err` is never cached, and its unlock stays inline.
+#[tokio::test(start_paused = true)]
+async fn write_behind_err_result_sends_no_set() {
+    #[cachekit(client = cache, ttl = 600, interop = "fail", namespace = "timing", write_behind = true)]
+    async fn fail_behind(cache: &CacheKit, id: u64) -> Result<u64, CachekitError> {
+        Err(CachekitError::Config(format!("origin {id} failed")))
+    }
+    let backend = Timed::new();
+    assert!(fail_behind(&backend.client(), 42).await.is_err());
+    assert_eq!(backend.ops_by(Instant::now()), ["get", "lock", "unlock"]);
+}
+
+/// A call that cannot be polled by tokio: no runtime, so nothing would send a
+/// spawned SET. It stays inline and is never dropped.
+#[test]
+fn write_behind_without_a_runtime_writes_inline() {
+    #[cachekit(client = cache, ttl = 600, interop = "fill", namespace = "timing", write_behind = true)]
+    async fn bare(cache: &CacheKit, id: u64) -> Result<u64, CachekitError> {
+        Ok(id * 10)
+    }
+    /// Answers every call at once, with no tokio timer.
+    #[derive(Default)]
+    struct Bare(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+    #[cfg_attr(not(feature = "unsync"), async_trait)]
+    #[cfg_attr(feature = "unsync", async_trait(?Send))]
+    impl Backend for Bare {
+        async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, BackendError> {
+            Ok(self.0.lock().unwrap().get(key).cloned())
+        }
+        async fn set(
+            &self,
+            key: &str,
+            value: Vec<u8>,
+            _ttl: Option<Duration>,
+        ) -> Result<(), BackendError> {
+            self.0.lock().unwrap().insert(key.to_owned(), value);
+            Ok(())
+        }
+        async fn delete(&self, key: &str) -> Result<bool, BackendError> {
+            Ok(self.0.lock().unwrap().remove(key).is_some())
+        }
+        async fn exists(&self, key: &str) -> Result<bool, BackendError> {
+            Ok(self.0.lock().unwrap().contains_key(key))
+        }
+        async fn health(&self) -> Result<HealthStatus, BackendError> {
+            Err(BackendError::permanent("unused"))
+        }
+    }
+    let store = Arc::default();
+    let bare_backend = Bare(Arc::clone(&store));
+    #[cfg(not(feature = "unsync"))]
+    let shared: SharedBackend = Arc::new(bare_backend);
+    #[cfg(feature = "unsync")]
+    let shared: SharedBackend = std::rc::Rc::new(bare_backend);
+    let cache = CacheKit::builder().backend(shared).build().unwrap();
+
+    let call = std::pin::pin!(bare(&cache, 43));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let std::task::Poll::Ready(value) = std::future::Future::poll(call, &mut cx) else {
+        panic!("nothing to wait for");
+    };
+    assert_eq!(value.unwrap(), 430);
+    assert!(store.lock().unwrap().contains_key(&fill_key(43)));
+}
+
+/// The rest needs the guard and the spawned write.
+#[cfg(all(feature = "l1", not(feature = "unsync")))]
+mod behind {
+    use super::*;
+
+    /// Leader and same-key local follower both return at the L1 write.
+    #[tokio::test(start_paused = true)]
+    async fn local_follower_reads_l1_without_waiting_for_the_set() {
+        let backend = Timed::new();
+        let cache = backend.client();
+        let t0 = Instant::now();
+        let timed = async || (fill_behind(&cache, 50).await.unwrap(), since(t0));
+        let follower = async {
+            tokio::task::yield_now().await;
+            timed().await
+        };
+        let (leader, follower) = tokio::join!(timed(), follower);
+        println!("write-behind leader {leader:?}, local follower {follower:?}");
+        assert_eq!(leader, (500, GET + LOCK + ORIGIN));
+        assert_eq!(follower, leader);
+        assert_eq!(BEHIND_RUNS.get(), 1);
+        assert_eq!(backend.count(&["set"]), 0, "both returned before the SET");
+    }
+
+    /// Another process that misses during the background SET contests the
+    /// lock, polls, and finds the fill: the lease frees only after the SET.
+    #[tokio::test(start_paused = true)]
+    async fn a_remote_waiter_sees_the_fill_before_the_lock_frees() {
+        let backend = Timed::new();
+        let (here, elsewhere) = (backend.client(), backend.client());
+        let remote = async {
+            tokio::time::sleep(ms(LOCK)).await;
+            fill_behind(&elsewhere, 51).await.unwrap()
+        };
+        let (a, b) = tokio::join!(fill_behind(&here, 51), remote);
+        assert_eq!((a.unwrap(), b), (510, 510));
+        assert_eq!(BEHIND_RUNS.get(), 1, "the remote waiter never computes");
+        assert_eq!(backend.count(&["set"]), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_background_set_leaves_no_l1_entry_and_unlocks() {
+        let mut backend = Timed::new();
+        backend.set_fails = true;
+        let cache = backend.client();
+        assert_eq!(fill_behind(&cache, 52).await.unwrap(), 520);
+        assert_eq!(cache.l1_entry_count(), Some(1), "in L1 at return");
+
+        tokio::time::sleep(ms(SET + 1)).await;
+        assert_eq!(cache.l1_entry_count(), Some(0), "the failed SET removes it");
+        // A re-miss sends the unanswered unlock itself and leads.
+        let gets = backend.gets();
+        assert_eq!(fill_behind(&cache, 52).await.unwrap(), 520);
+        assert_eq!(BEHIND_RUNS.get(), 2);
+        assert_eq!(backend.gets() - gets, 1, "led without polling");
+    }
+
+    /// The newer write waits for the failing SET, so its entry survives it.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_background_set_spares_a_newer_l1_entry() {
+        let mut backend = Timed::new();
+        backend.set_fails = true;
+        let cache = backend.client();
+        assert_eq!(fill_behind(&cache, 53).await.unwrap(), 530);
+        // A read that finds L2 holding a newer value backfills L1.
+        let bytes = serialize_value(&InteropValue::from(7_u64)).unwrap();
+        backend.st().store.insert(fill_key(53), bytes);
+        tokio::time::sleep(ms(SET + 1)).await;
+        assert_eq!(fill_behind(&cache, 53).await.unwrap(), 7);
+        tokio::time::sleep(ms(UNLOCK + SET)).await;
+        assert_eq!(cache.l1_entry_count(), Some(1));
+    }
+
+    /// A delete or set issued after return, by the client or a clone, runs
+    /// after the pending SET and wins in both layers.
+    #[tokio::test(start_paused = true)]
+    async fn a_later_delete_or_set_wins() {
+        let backend = Timed::new();
+        let cache = backend.client();
+        for (id, deleter) in [(54, cache.clone()), (55, cache.clone())] {
+            let by = if id == 54 { &cache } else { &deleter };
+            assert_eq!(fill_behind(&cache, id).await.unwrap(), id * 10);
+            assert!(by.delete(&fill_key(id)).await.unwrap(), "after the SET");
+            tokio::time::sleep(ms(1_000)).await;
+            assert!(!backend.st().store.contains_key(&fill_key(id)), "L2");
+            assert_eq!(cache.l1_entry_count(), Some(0), "L1");
+        }
+
+        assert_eq!(fill_behind(&cache, 56).await.unwrap(), 560);
+        cache.set(&fill_key(56), &1_u64).await.unwrap();
+        tokio::time::sleep(ms(1_000)).await;
+        let want = serialize_value(&InteropValue::from(1_u64)).unwrap();
+        assert_eq!(backend.st().store.get(&fill_key(56)), Some(&want));
+        assert_eq!(fill_behind(&cache, 56).await.unwrap(), 1);
+    }
+
+    /// The documented cost: a delete from another process (here a separately
+    /// built client) does not wait for the SET, which then lands after it.
+    #[tokio::test(start_paused = true)]
+    async fn another_clients_delete_is_overtaken_by_the_pending_set() {
+        let backend = Timed::new();
+        let (here, elsewhere) = (backend.client(), backend.client());
+        assert_eq!(fill_behind(&here, 57).await.unwrap(), 570);
+        elsewhere.delete(&fill_key(57)).await.unwrap();
+        assert!(!backend.st().store.contains_key(&fill_key(57)));
+        tokio::time::sleep(ms(SET + 1)).await;
+        assert!(backend.st().store.contains_key(&fill_key(57)));
+    }
+
+    /// 65 concurrent misses: 64 go behind, and the one that finds the queue
+    /// full waits for its own SET, as without the option.
+    #[tokio::test(start_paused = true)]
+    async fn a_full_queue_writes_on_the_callers_path() {
+        let backend = Timed::new();
+        let cache = backend.client();
+        let t0 = Instant::now();
+        let mut calls = tokio::task::JoinSet::new();
+        for id in 100..165 {
+            let cache = cache.clone();
+            calls.spawn(async move {
+                assert_eq!(fill_behind(&cache, id).await.unwrap(), id * 10);
+                since(t0)
+            });
+        }
+        let waits = calls.join_all().await;
+        let behind = GET + LOCK + ORIGIN;
+        let count = |want| waits.iter().filter(|w| **w == want).count();
+        assert_eq!((count(behind), count(behind + SET)), (64, 1), "{waits:?}");
+
+        tokio::time::sleep(ms(SET + UNLOCK + 1)).await;
+        assert_eq!(backend.count(&["set"]), 65, "no write is dropped");
+        let t1 = Instant::now();
+        assert_eq!(fill_behind(&cache, 165).await.unwrap(), 1_650);
+        assert_eq!(since(t1), behind, "a drained queue takes writes again");
+    }
+
+    /// The fill leaves L1 (capacity 0) while its SET is in flight. A re-miss
+    /// that locks with its first read has an unlock pending, and must not send
+    /// it before the SET lands.
+    #[tokio::test(start_paused = true)]
+    async fn a_combined_re_miss_never_unlocks_before_the_set() {
+        let backend = Timed::combining();
+        let cache = backend.builder().l1_capacity(0).build().unwrap();
+        assert_eq!(fill_behind(&cache, 58).await.unwrap(), 580);
+        assert_eq!(fill_behind(&cache, 58).await.unwrap(), 580);
+        assert_eq!(BEHIND_RUNS.get(), 1, "the re-miss reads the landed SET");
+        let ops = backend.ops_by(Instant::now());
+        assert_eq!(ops[..2], ["get_or_lock", "set"], "{ops:?}");
+        assert!(ops[2..].contains(&"unlock"), "{ops:?}");
+    }
+
+    /// The store's shorter bound still applies to the copy already in L1.
+    #[tokio::test(start_paused = true)]
+    async fn the_stores_write_bound_reaches_the_l1_copy() {
+        for (fresh_for, kept) in [(Duration::ZERO, 0), (Duration::from_secs(9), 1)] {
+            let mut backend = Timed::new();
+            backend.fresh_for = Some(fresh_for);
+            let cache = backend.client();
+            assert_eq!(fill_behind(&cache, 59).await.unwrap(), 590);
+            assert_eq!(cache.l1_entry_count(), Some(1));
+            tokio::time::sleep(ms(SET + 1)).await;
+            assert_eq!(cache.l1_entry_count(), Some(kept), "{fresh_for:?}");
+        }
+    }
+
+    /// The documented loss: the runtime is dropped right after the call, so
+    /// the fill never reaches L2. L1 drops it too, and the next call sends the
+    /// pending unlock and leads.
+    #[test]
+    fn a_dropped_runtime_loses_the_fill_from_both_layers() {
+        let backend = Timed::new();
+        let cache = backend.client();
+        current_thread().block_on(async {
+            assert_eq!(fill_behind(&cache, 60).await.unwrap(), 600);
+        });
+        assert!(backend.st().store.is_empty(), "lost from L2");
+        assert_eq!(cache.l1_entry_count(), Some(0), "and from L1");
+
+        current_thread().block_on(async {
+            let gets = backend.gets();
+            assert_eq!(fill_behind(&cache, 60).await.unwrap(), 600);
+            assert_eq!(backend.gets() - gets, 1, "led without polling");
+        });
+    }
 }

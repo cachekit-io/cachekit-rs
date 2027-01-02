@@ -150,6 +150,9 @@ pub mod encryption;
 #[cfg(feature = "l1")]
 pub mod l1;
 
+#[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+mod write_behind;
+
 /// Reliability tier: retry with backoff + jitter, circuit breaker.
 #[cfg(all(feature = "reliability", not(target_arch = "wasm32")))]
 pub mod reliability;

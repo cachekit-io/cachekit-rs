@@ -44,6 +44,13 @@
 //! queued behind another holder never contests the lease. Its
 //! stale-while-revalidate refresh still takes both locks.
 //!
+//! With `#[cachekit(write_behind = true)]` a cold miss returns once its value
+//! is in L1, and one spawned task sends the backend write, then the unlock. The
+//! task holds the distributed lock until the write settles, so another process
+//! polling for the fill still finds it before the lock frees; a failed write
+//! unlocks too. The in-process lock frees at return, so local followers read
+//! L1 without waiting for the write.
+//!
 //! Manual usage follows the same shape:
 //!
 //! ```no_run
@@ -253,6 +260,9 @@ struct PendingRelease {
     lock_id: String,
     /// Set once the backend answered the unlock (released, or already gone).
     answered: Arc<AtomicBool>,
+    /// The key's mutation state, when the unlock follows a write-behind fill:
+    /// held until that fill's L2 write settles.
+    write: Option<Arc<MutationState>>,
 }
 
 #[cfg(all(
@@ -270,7 +280,14 @@ impl PendingRelease {
     /// owner-checked, so a duplicate, or the task's late original, is
     /// harmless. If this unlock fails too, the re-miss polls like any
     /// contested follower, for at most one lock timeout.
+    ///
+    /// An unlock that follows a write-behind fill does wait, for that fill's
+    /// write: freeing the lease first would let another process miss and
+    /// compute. The caller's read of the key waits for the same write anyway.
     async fn settle(&self, backend: &SharedBackend, full_key: &str) {
+        if let Some(write) = &self.write {
+            drop(write.lock.lock().await);
+        }
         if !self.answered.load(Ordering::Acquire) {
             release_lock(backend, full_key, &self.lock_id).await;
         }
@@ -438,6 +455,59 @@ impl MutationGuard {
 
     pub(crate) fn advance(&self) {
         self.state.version.fetch_add(1, Ordering::Release);
+    }
+}
+
+// ── Detached unlock ──────────────────────────────────────────────────────────
+
+/// A distributed unlock taken out of its flight by [`SingleFlight::detach`].
+#[cfg(all(
+    feature = "reliability",
+    feature = "l1",
+    not(feature = "unsync"),
+    not(target_arch = "wasm32")
+))]
+pub(crate) struct Unlock {
+    map: crate::client::SharedFlight,
+    backend: SharedBackend,
+    full_key: String,
+    lock_id: String,
+    answered: Arc<AtomicBool>,
+}
+
+#[cfg(all(
+    feature = "reliability",
+    feature = "l1",
+    not(feature = "unsync"),
+    not(target_arch = "wasm32")
+))]
+impl Unlock {
+    pub(crate) async fn send(self) {
+        if release_lock(&self.backend, &self.full_key, &self.lock_id).await {
+            self.answered.store(true, Ordering::Release);
+            self.map.unpin(&self.full_key, &self.answered);
+        }
+    }
+}
+
+/// Without `reliability` no flight holds a distributed lock.
+#[cfg(all(
+    feature = "l1",
+    not(feature = "reliability"),
+    not(feature = "unsync"),
+    not(target_arch = "wasm32")
+))]
+pub(crate) enum Unlock {}
+
+#[cfg(all(
+    feature = "l1",
+    not(feature = "reliability"),
+    not(feature = "unsync"),
+    not(target_arch = "wasm32")
+))]
+impl Unlock {
+    pub(crate) async fn send(self) {
+        match self {}
     }
 }
 
@@ -620,16 +690,7 @@ impl SingleFlight {
     /// [`Self::release`]. A later lock attempt on the key re-sends an unlock
     /// the backend has not answered (see [`PendingRelease::settle`]).
     #[doc(hidden)]
-    #[cfg_attr(
-        not(all(
-            feature = "reliability",
-            feature = "l1",
-            not(feature = "unsync"),
-            not(target_arch = "wasm32")
-        )),
-        allow(unused_mut)
-    )]
-    pub async fn __release_detached(mut self) {
+    pub async fn __release_detached(self) {
         #[cfg(all(
             feature = "reliability",
             feature = "l1",
@@ -637,37 +698,58 @@ impl SingleFlight {
             not(target_arch = "wasm32")
         ))]
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            if let Some(lock_id) = self.lock_id.take() {
-                let answered = Arc::new(AtomicBool::new(false));
-                let full_key = std::mem::take(&mut self.full_key);
-                self.map.pin(
-                    &full_key,
-                    Arc::clone(tokio::sync::OwnedMutexGuard::mutex(&self.local)),
-                    Arc::clone(&answered),
-                );
-                let unlock = {
-                    let (map, backend, lock_id, answered) = (
-                        self.map.clone(),
-                        self.backend.clone(),
-                        lock_id.clone(),
-                        Arc::clone(&answered),
-                    );
-                    async move {
-                        if release_lock(&backend, &full_key, &lock_id).await {
-                            answered.store(true, Ordering::Release);
-                            map.unpin(&full_key, &answered);
-                        }
-                    }
-                };
+            if let Some(unlock) = self.detach(None) {
+                let unlock = unlock.send();
                 // Keep the caller's span, so a failed unlock traces under it.
                 #[cfg(feature = "tracing")]
                 let unlock = tracing::Instrument::instrument(unlock, tracing::Span::current());
                 drop(runtime.spawn(unlock));
-                self.local.pending_release = Some(PendingRelease { lock_id, answered });
             }
             return;
         }
         self.release().await;
+    }
+
+    /// Free the per-key lock now and hand the distributed unlock, if this
+    /// flight holds that lock, to the caller to send. Until the backend answers
+    /// it, a later lock attempt on the key re-sends it
+    /// ([`PendingRelease::settle`]), but never before `write`, the key's
+    /// mutation state, is free: a write-behind fill holds it until its L2
+    /// write settles, and the unlock must follow that write.
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    #[cfg_attr(
+        not(feature = "reliability"),
+        allow(clippy::unused_self, clippy::needless_pass_by_value)
+    )]
+    pub(crate) fn detach(self, write: Option<Arc<MutationState>>) -> Option<Unlock> {
+        #[cfg(feature = "reliability")]
+        {
+            let mut flight = self;
+            let lock_id = flight.lock_id.take()?;
+            let answered = Arc::new(AtomicBool::new(false));
+            flight.map.pin(
+                &flight.full_key,
+                Arc::clone(tokio::sync::OwnedMutexGuard::mutex(&flight.local)),
+                Arc::clone(&answered),
+            );
+            flight.local.pending_release = Some(PendingRelease {
+                lock_id: lock_id.clone(),
+                answered: Arc::clone(&answered),
+                write,
+            });
+            Some(Unlock {
+                map: flight.map,
+                backend: flight.backend,
+                full_key: flight.full_key,
+                lock_id,
+                answered,
+            })
+        }
+        #[cfg(not(feature = "reliability"))]
+        {
+            let _ = write;
+            None
+        }
     }
 
     /// Run one poll re-check, cut off at a contested flight's deadline.

@@ -174,7 +174,7 @@ For a bare byte value, store a `serde_bytes::ByteBuf`. Either form decodes into 
 | **CacheKit** | `get` / `set` / `delete` / `exists` with automatic L1 → L2 layering; with a master key configured, every value is AES-256-GCM encrypted before storage (zero-knowledge) |
 | **SecureCache** | The same encryption as a handle (`cache.secure_cache()`) that refuses a client without a key |
 | **Backend** | Pluggable trait — CacheKit Cloud, Redis, Memcached, local File, Cloudflare Workers |
-| **L1 Cache** | In-process cache ([quick_cache](https://crates.io/crates/quick_cache)) with per-entry TTL, write-through + backfill |
+| **L1 Cache** | In-process cache ([quick_cache](https://crates.io/crates/quick_cache)) with per-entry TTL, write-through (opt-in [write-behind](#write-behind) for `#[cachekit]` misses) + backfill |
 
 > [!TIP]
 > For the Python SDK with decorators, see [`cachekit`](https://github.com/cachekit-io/cachekit-py).
@@ -378,6 +378,7 @@ When the `l1` feature is enabled (default), CacheKit keeps an in-process cache i
 │                                                         │
 │  SET path:                                              │
 │  write to L2 backend ──► write-through to L1            │
+│  write_behind miss: L1 ──► return, L2 in the background │
 │                                                         │
 │  DELETE path:                                           │
 │  invalidate L1 first ──► delete from L2 backend         │
@@ -390,7 +391,7 @@ When the `l1` feature is enabled (default), CacheKit keeps an in-process cache i
 
 | Behavior | Detail |
 |:---------|:-------|
-| **Write-through** | `set()` writes to L2 first, then to L1 once L2 accepted the write. The L1 copy lives no longer than the write's TTL. On CacheKit Cloud, an `X-CacheKit-Fresh-For` on the `PUT` response (the store applied a shorter TTL, as a plan maximum does) bounds it further. Both bounds run from when the `PUT` response arrives, not from when the copy enters L1, so a delay in between (a slow backend wrapper) shortens the copy; a malformed value or `0` keeps no L1 copy at all, so the next read goes to the server. A `refresh_ttl()` (`PATCH /ttl`) never lengthens an L1 copy |
+| **Write-through** | `set()` writes to L2 first, then to L1 once L2 accepted the write. The L1 copy lives no longer than the write's TTL. On CacheKit Cloud, an `X-CacheKit-Fresh-For` on the `PUT` response (the store applied a shorter TTL, as a plan maximum does) bounds it further. Both bounds run from when the `PUT` response arrives, not from when the copy enters L1, so a delay in between (a slow backend wrapper) shortens the copy; a malformed value or `0` keeps no L1 copy at all, so the next read goes to the server. A `refresh_ttl()` (`PATCH /ttl`) never lengthens an L1 copy. The exception is a `#[cachekit(write_behind = true)]` cold miss, which writes L1 first ([Write-behind](#write-behind)) |
 | **Backfill on miss** | L2 hits populate L1 for at most 30 s. On CacheKit Cloud a shorter `X-CacheKit-Fresh-For` bounds it further, and a hit labelled stale or with `Fresh-For: 0` is not backfilled at all, so the next read goes back to the server |
 | **Invalidate-first** | `delete()` evicts L1 before touching L2 |
 | **Encrypted L1** | A client with encryption configured stores ciphertext in L1 (never plaintext) |
@@ -467,6 +468,53 @@ fraction; enabled by default) and cachekit-ts (`getWithSwr`). Worth knowing:
   there is no SWR; the builder knobs don't exist there, so misuse is a
   compile error rather than a silent no-op. A sync function under
   `#[cachekit]` is likewise a clear compile-time error.
+
+### Write-behind
+
+By default a `#[cachekit]` cold miss waits for its backend write before it
+returns. With `write_behind = true` it returns once the value is serialized
+(and encrypted, on an encrypting client) and in L1, and one background task
+sends the backend write, then the unlock. That saves the caller one write round
+trip per cold miss, and a same-key caller waiting in the same process reads the
+value from L1 at the same moment. It is opt-in, off by default, and no preset
+sets it.
+
+```rust,ignore
+#[cachekit(client = cache, ttl = 600, interop = "lookup", namespace = "search", write_behind = true)]
+async fn lookup(cache: &CacheKit, term: String) -> Result<Hits, CachekitError> {
+    search(&term).await
+}
+```
+
+> [!CAUTION]
+> Do not enable it for values that must not outlive an invalidation in another
+> process, such as authorization decisions or entitlements. A `delete()` from
+> another process, or from a separately built client, does not wait for a
+> pending write. That write can land after it and put the old value back in the
+> backend for its full TTL.
+
+- **Visibility.** Until the write lands, other processes miss the key. On a
+  lock-capable backend the distributed fill lock is held until then, so a
+  process that misses meanwhile waits for the fill instead of recomputing, up to
+  the lock's 5 s timeout. With `distributed_lock = false` it recomputes.
+- **Loss.** A write still in flight when the tokio runtime shuts down is lost,
+  and nothing flushes it. The next call recomputes. Do not count on the
+  backend holding the value when the call returns.
+- **Same client.** A `set()` or `delete()` of the key through this client or a
+  clone waits for the pending write, runs after it, and wins in both layers.
+- **Failures.** A failed write is never returned. It removes the value from L1,
+  and is an `op=set` event with `error_kind` under the `tracing` feature.
+- **Bound.** A client and its clones keep at most 64 writes and 16 MiB pending.
+  A miss past either bound writes on the caller's path, as without the option.
+- **When it does nothing.** Without an L1 (`.no_l1()`, or no `l1` feature),
+  without a tokio runtime, under `unsync` and on wasm32, the write stays on the
+  caller's path. Explicit `set()` calls and the SWR refresh are unaffected.
+
+> [!WARNING]
+> The runtime must keep running after the call returns. On a `current_thread`
+> runtime that nothing is driving (one `block_on` per call, say), the write makes
+> no progress. Until that runtime runs again, a `set()`, a `delete()`, or a read
+> of that key that L1 cannot serve fresh waits if it comes from another runtime.
 
 ## Encryption
 
@@ -607,7 +655,7 @@ With the `reliability` feature (default, native only), the `production`, `secure
 | **Circuit breaker** | closed → open after N retryable failures in a rolling window; fails fast (`BackendErrorKind::CircuitOpen`) while open; half-open probes recovery | threshold 5, window 60 s, open 5 s, 3 probes, close after 3 successes |
 | **Backpressure** | Bounds concurrent backend data ops with a semaphore + bounded waiting queue; over-limit calls are shed with `BackendErrorKind::Backpressure` before reaching the backend — a slow backend can't exhaust the caller's connection pool or memory | 100 concurrent, 1 000 queued, 100 ms wait (Python SDK parity) |
 | **Graceful degradation** | On outage-class backend failure (transient, timeout, open breaker, backpressure shed), `#[cachekit]`-wrapped functions run uncached (fail-open); permanent/auth errors propagate — a wrong API key fails loudly. `#[cachekit(secure)]` paths fail **closed** on everything — encrypted workloads never silently degrade | built into the macro |
-| **Single-flight** | Concurrent misses of one key collapse to a single execution: per-key in-process lock, plus a distributed fill lock across processes on lock-capable backends (CacheKit Cloud, Redis). On single-node Redis the cold miss's first read carries the lock attempt (see [Redis](#redis)); under `reliability` that combined call passes the backpressure limiter and circuit breaker like a read but is never retried, since a retry after a lost reply would find its own lock and report it contested. A combined call that times out or loses its connection counts no breaker failure: the cold miss re-reads the key with a plain, retried `GET`, which is the breaker's sample, serves a value it finds, and on a miss leads without the lock. One the server refuses (a full or read-only server, scripting denied) falls back to the separate read and lock call. One the stack sheds or fails fast fails the read as a plain read would, and the lock call follows. `#[cachekit(..., distributed_lock = false)]` drops that lock for one function's cold misses: no lock or unlock round trip, in-process dedup kept, and processes that miss one key together may each run the function. Its SWR background refresh still sends the lock and unlock | in-process always on; cross-process on by default (`distributed_lock = true`); cross-process 5 s lock, 100 ms polls, and a contested waiter computes once 5 s have passed since its own lock attempt; with `l1` on a tokio runtime (never under `unsync`), a stored fill's unlock is sent without the caller waiting for it; the client's next lock attempt on that key re-sends it if the backend has not answered, and if the caller's runtime is dropped or idle first, the lease can stay held for up to its 5 s timeout |
+| **Single-flight** | Concurrent misses of one key collapse to a single execution: per-key in-process lock, plus a distributed fill lock across processes on lock-capable backends (CacheKit Cloud, Redis). On single-node Redis the cold miss's first read carries the lock attempt (see [Redis](#redis)); under `reliability` that combined call passes the backpressure limiter and circuit breaker like a read but is never retried, since a retry after a lost reply would find its own lock and report it contested. A combined call that times out or loses its connection counts no breaker failure: the cold miss re-reads the key with a plain, retried `GET`, which is the breaker's sample, serves a value it finds, and on a miss leads without the lock. One the server refuses (a full or read-only server, scripting denied) falls back to the separate read and lock call. One the stack sheds or fails fast fails the read as a plain read would, and the lock call follows. `#[cachekit(..., distributed_lock = false)]` drops that lock for one function's cold misses: no lock or unlock round trip, in-process dedup kept, and processes that miss one key together may each run the function. Its SWR background refresh still sends the lock and unlock. With `write_behind = true` the in-process lock frees once the value is in L1, and the distributed lock is held until the background write settles ([Write-behind](#write-behind)) | in-process always on; cross-process on by default (`distributed_lock = true`); cross-process 5 s lock, 100 ms polls, and a contested waiter computes once 5 s have passed since its own lock attempt; with `l1` on a tokio runtime (never under `unsync`), a stored fill's unlock is sent without the caller waiting for it; the client's next lock attempt on that key re-sends it if the backend has not answered, and if the caller's runtime is dropped or idle first, the lease can stay held for up to its 5 s timeout |
 | **Stale-while-revalidate** | Stale-but-unexpired L1 hits are served immediately while one single-flight-deduplicated background task re-executes the function ([details](#stale-while-revalidate-swr)) | on by default with `l1` (native); threshold 0.5 × entry TTL ±10% jitter |
 
 Retry sits *inside* the breaker (one exhausted retry sequence = one breaker failure) and backpressure sits *outside* both — one permit per logical operation, held across the whole retry sequence, so retry amplification is bounded and shed calls never skew breaker state. Degradation, single-flight, and SWR sit in the `#[cachekit]` macro around the read path — the same composition as the TypeScript SDK's `ReliabilityExecutor` and the Python decorator.

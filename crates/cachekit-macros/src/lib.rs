@@ -19,6 +19,8 @@ struct MacroArgs {
     secure: bool,
     /// Take the distributed fill lock on a cold miss (default `true`).
     distributed_lock: bool,
+    /// Return a cold miss before its L2 write lands (default `false`).
+    write_behind: bool,
 }
 
 /// Compile-time mirror of the interop/v1 segment grammar
@@ -85,6 +87,7 @@ impl Parse for MacroArgs {
         let mut namespace: Option<String> = None;
         let mut secure = false;
         let mut distributed_lock = true;
+        let mut write_behind = false;
 
         while !input.is_empty() {
             let key: Ident = input.parse()?;
@@ -114,6 +117,10 @@ impl Parse for MacroArgs {
                 "distributed_lock" => {
                     input.parse::<Token![=]>()?;
                     distributed_lock = input.parse::<LitBool>()?.value;
+                }
+                "write_behind" => {
+                    input.parse::<Token![=]>()?;
+                    write_behind = input.parse::<LitBool>()?.value;
                 }
                 other => {
                     return Err(syn::Error::new(
@@ -157,6 +164,7 @@ impl Parse for MacroArgs {
             namespace,
             secure,
             distributed_lock,
+            write_behind,
         })
     }
 }
@@ -237,6 +245,9 @@ fn extract_ok_type(ret: &ReturnType) -> syn::Result<Type> {
 ///   stale-while-revalidate refresh still takes the lock (it runs off the
 ///   caller's path). The per-function counterpart of TypeScript's per-cache
 ///   `stampede.distributedLock`, which defaults to off there.
+/// - `write_behind = <bool>` (optional, default `false`): `true` returns a
+///   cold miss once its value is in L1 and sends the backend write, then the
+///   unlock, from a background task. See *Write-behind*.
 ///
 /// # Requirements
 ///
@@ -320,6 +331,35 @@ fn extract_ok_type(ret: &ReturnType) -> syn::Result<Type> {
 ///   with the `reliability` feature, unless `distributed_lock = false`).
 ///   Waiters re-read the filled entry instead of recomputing. See
 ///   `cachekit::flight`.
+///
+/// # Write-behind
+///
+/// By default a cold miss waits for its backend write before it returns. With
+/// `write_behind = true` it returns once the value is serialized (and
+/// encrypted, on an encrypting client) and in L1, which saves that round trip.
+/// Opt in only where these costs are acceptable:
+///
+/// - **Visibility**: until the write lands, other processes miss the key. The
+///   distributed fill lock, if taken, is held until then, so a process already
+///   waiting on it still finds the fill.
+/// - **Loss**: a write still in flight when the tokio runtime shuts down is
+///   lost, and the next call recomputes.
+/// - **Invalidation**: a `delete` or `set` through this client or a clone
+///   waits for the pending write and wins. One from **another process**, or
+///   another separately built client, can be overtaken by it, and the old value
+///   is then back for its full TTL. Do not use it for values that must not
+///   outlive an invalidation elsewhere, such as authorization decisions.
+///
+/// The runtime must keep running after the call returns. On a `current_thread`
+/// runtime that nothing drives, the write does not progress, and a `set`,
+/// `delete`, or backend or stale read of that key from another runtime waits
+/// until it does.
+///
+/// A client and its clones keep at most 64 writes and 16 MiB pending. Past
+/// either bound, and without an L1 (`no_l1()`, or no `l1` feature), without a
+/// tokio runtime, under `unsync` or on wasm32, the write stays on the caller's
+/// path as without the option. A failed background write is traced and removes
+/// the L1 entry. The stale-while-revalidate refresh is unaffected.
 ///
 /// # Example
 ///
@@ -588,6 +628,48 @@ fn expand(args: &MacroArgs, mut func: ItemFn) -> syn::Result<TokenStream2> {
         )
     };
 
+    // Cache on success. A failed store still returns the result, so it is
+    // traced (kind and key hash only). A stored fill releases the distributed
+    // lock without waiting for the unlock; after an error or a failed store a
+    // re-call would miss again, so the unlock stays inline and that re-call
+    // never contests this call's own lock. With `write_behind` the client does
+    // all of that, and sends the write off the caller's path when it can.
+    let store = if args.write_behind {
+        let require_encryption = args
+            .secure
+            .then(|| quote! { #client_ident.secure_cache()?; });
+        quote! {
+            if let Ok(ref __ck_val) = __ck_result {
+                #require_encryption
+                #client_ident.__store_behind(
+                    &__ck_key,
+                    __ck_val,
+                    std::time::Duration::from_secs(#ttl_secs),
+                    __ck_flight,
+                ).await;
+            } else {
+                __ck_flight.release().await;
+            }
+        }
+    } else {
+        quote! {
+            let __ck_stored = if let Ok(ref __ck_val) = __ck_result {
+                let __ck_store = { #set_expr };
+                if let Err(ref __ck_err) = __ck_store {
+                    cachekit::metrics::__trace_store_error(&__ck_key, __ck_err);
+                }
+                __ck_store.is_ok()
+            } else {
+                false
+            };
+            if __ck_stored {
+                __ck_flight.__release_detached().await;
+            } else {
+                __ck_flight.release().await;
+            }
+        }
+    };
+
     // Capture the original function body.
     let original_body = &func.block;
 
@@ -747,26 +829,7 @@ fn expand(args: &MacroArgs, mut func: ItemFn) -> syn::Result<TokenStream2> {
             // Execute original function body
             let __ck_result: #ret_ty = (async #original_body).await;
 
-            // Cache on success. A failed store still returns the result, so
-            // it is traced (kind and key hash only). A stored fill releases
-            // the distributed lock without waiting for the unlock; after an
-            // error or a failed store a re-call would miss again, so the
-            // unlock stays inline and that re-call never contests this
-            // call's own lock.
-            let __ck_stored = if let Ok(ref __ck_val) = __ck_result {
-                let __ck_store = { #set_expr };
-                if let Err(ref __ck_err) = __ck_store {
-                    cachekit::metrics::__trace_store_error(&__ck_key, __ck_err);
-                }
-                __ck_store.is_ok()
-            } else {
-                false
-            };
-            if __ck_stored {
-                __ck_flight.__release_detached().await;
-            } else {
-                __ck_flight.release().await;
-            }
+            #store
             __ck_result
         }
     };
@@ -948,6 +1011,35 @@ mod tests {
         }
         assert!(expand_with(", distributed_lock = \"no\"").is_err());
         assert!(expand_with(", distributed_lock").is_err());
+    }
+
+    /// `write_behind` is off by default, takes a bool literal, and only `true`
+    /// hands the store to the write-behind path.
+    #[test]
+    fn write_behind_is_opt_in() {
+        let expand_with = |extra: &str| {
+            let args = syn::parse_str::<MacroArgs>(&format!(
+                "client = cache, ttl = 60, interop = \"get_user\", namespace = \"users\"{extra}"
+            ))?;
+            let func: syn::ItemFn = syn::parse_quote! {
+                async fn get_user(cache: &CacheKit, id: u64) -> Result<String, CachekitError> {
+                    Ok(format!("User {id}"))
+                }
+            };
+            expand(&args, func).map(|tokens| tokens.to_string())
+        };
+        let default = expand_with("").expect("expands");
+        assert!(!default.contains("__store_behind"));
+        assert_eq!(
+            default,
+            expand_with(", write_behind = false").expect("expands")
+        );
+        for extra in [", write_behind = true", ", secure, write_behind = true"] {
+            let code = expand_with(extra).expect("expands");
+            assert!(code.contains("__store_behind"), "{extra:?}");
+        }
+        assert!(expand_with(", write_behind = \"yes\"").is_err());
+        assert!(expand_with(", write_behind").is_err());
     }
 
     /// Mirror of interop.rs's validate_segment acceptance table — the two
