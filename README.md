@@ -480,6 +480,7 @@ value from L1 at the same moment. It is opt-in, off by default, and no preset
 sets it.
 
 ```rust,ignore
+// Needs a multi_thread tokio runtime, the #[tokio::main] default.
 #[cachekit(client = cache, ttl = 600, interop = "lookup", namespace = "search", write_behind = true)]
 async fn lookup(cache: &CacheKit, term: String) -> Result<Hits, CachekitError> {
     search(&term).await
@@ -508,15 +509,12 @@ async fn lookup(cache: &CacheKit, term: String) -> Result<Hits, CachekitError> {
   and is an `op=set` event with `error_kind` under the `tracing` feature.
 - **Bound.** A client and its clones keep at most 64 writes and 16 MiB pending.
   A miss past either bound writes on the caller's path, as without the option.
-- **When it does nothing.** Without an L1 (`.no_l1()`, or no `l1` feature),
-  without a tokio runtime, under `unsync` and on wasm32, the write stays on the
-  caller's path. Explicit `set()` calls and the SWR refresh are unaffected.
-
-> [!WARNING]
-> The runtime must keep running after the call returns. On a `current_thread`
-> runtime that nothing is driving (one `block_on` per call, say), the write makes
-> no progress. Until that runtime runs again, a `set()`, a `delete()`, or a read
-> of that key that L1 cannot serve fresh waits if it comes from another runtime.
+- **When it does nothing.** The write goes behind only on a `multi_thread` tokio
+  runtime, whose workers drive it after the call returns. On a `current_thread`
+  runtime it stays on the caller's path, because nothing may ever run it there.
+  So it does without an L1 that holds the value (`.no_l1()`, a zero
+  `.l1_capacity()`, or no `l1` feature), without a tokio runtime, under `unsync`
+  and on wasm32. Explicit `set()` calls and the SWR refresh are unaffected.
 
 ## Encryption
 

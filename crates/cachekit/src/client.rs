@@ -1108,8 +1108,9 @@ impl CacheKit {
     /// and the unlock left to a spawned task ([`crate::write_behind`]).
     ///
     /// Without an L1 there is no mutation guard to order a later delete after
-    /// the write, and without a tokio runtime nothing would send it. In both
-    /// cases, and when the queue is full, the write stays on the caller's path,
+    /// the write, and only a `multi_thread` tokio runtime is sure to send it
+    /// after the call returns. Otherwise, and when the queue is full or L1 did
+    /// not keep the value, the write stays on the caller's path,
     /// as without the option. So does an unlock after a failed store. A failed
     /// store is traced, never returned. Macro plumbing for `#[cachekit]`; not
     /// public API.
@@ -1141,8 +1142,7 @@ impl CacheKit {
         let (bytes, l1_bytes) = self.share_with_l1(bytes);
 
         let mutation = match (slot, mutation) {
-            (Some(slot), Some(mutation)) => {
-                self.l1_set(&full_key, l1_bytes.clone(), ttl, None);
+            (Some(slot), Some(mutation)) if self.l1_hold(&full_key, l1_bytes.as_ref(), ttl) => {
                 crate::write_behind::spawn(
                     self,
                     full_key.into_owned(),
@@ -1171,6 +1171,28 @@ impl CacheKit {
                 flight.release().await;
             }
         }
+    }
+
+    /// Put a write-behind fill in L1 ahead of its write, and report whether L1
+    /// kept it: a zero-capacity L1 holds nothing.
+    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+    fn l1_hold(&self, full_key: &str, bytes: Option<&Bytes>, ttl: Duration) -> bool {
+        self.l1_set(full_key, bytes.cloned(), ttl, None);
+        self.l1.as_ref().is_some_and(|l1| l1.contains(full_key))
+    }
+
+    /// Let `write_behind` fills of this client and its clones go behind on a
+    /// `current_thread` runtime too. The caller vouches that it keeps driving
+    /// that runtime: if it stops, a `delete` of a key with a write pending
+    /// waits for good. For harnesses that need tokio's paused clock, which only
+    /// a `current_thread` runtime has; not public API.
+    #[doc(hidden)]
+    pub fn __assume_driven_runtime(&self) {
+        #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+        self.mutations
+            .writes
+            .assume_driven
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Without `l1`, under `unsync` and on wasm32 there is no mutation guard,

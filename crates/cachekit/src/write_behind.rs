@@ -6,12 +6,18 @@
 //! later `set`, `delete` or L2 read of that key through this client or a clone
 //! waits for the write and runs after it. It holds no in-process flight:
 //! same-key local followers read the value from L1 at once.
+//!
+//! That lock is why the write goes behind only on a `multi_thread` runtime,
+//! whose workers drive it after the call returns. A `current_thread` runtime
+//! may never be driven again, and the key's next `delete` would then wait
+//! forever; there the write stays on the caller's path.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, RuntimeFlavor};
 
 use crate::client::CacheKit;
 use crate::flight::{MutationGuard, MutationMap, SingleFlight};
@@ -22,16 +28,21 @@ const MAX_PENDING: usize = 64;
 /// Most payload bytes those writes hold (cachekit-py's bound).
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
-/// A client's pending writes, `(count, bytes)`. Lives in the [`MutationMap`]
+/// A client's pending writes. Lives in the [`MutationMap`]
 /// its clones share, so a client that never opts in pays no allocation and no
 /// field for it. A write that does not fit never waits for room: it goes out on
 /// the caller's path.
 #[derive(Default)]
-pub(crate) struct PendingWrites(Mutex<(usize, usize)>);
+pub(crate) struct PendingWrites {
+    /// `(count, bytes)`.
+    totals: Mutex<(usize, usize)>,
+    /// See [`CacheKit::__assume_driven_runtime`].
+    pub(crate) assume_driven: AtomicBool,
+}
 
 impl PendingWrites {
     fn totals(&self) -> MutexGuard<'_, (usize, usize)> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.totals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -45,9 +56,14 @@ pub(crate) struct Slot {
 
 impl Slot {
     /// Room for a write of `len` bytes, or `None` when either bound is reached
-    /// or there is no tokio runtime.
+    /// or no runtime is sure to drive the write after the caller returns.
     pub(crate) fn reserve(map: &Arc<MutationMap>, len: usize) -> Option<Self> {
         let runtime = Handle::try_current().ok()?;
+        if runtime.runtime_flavor() != RuntimeFlavor::MultiThread
+            && !map.writes.assume_driven.load(Ordering::Relaxed)
+        {
+            return None;
+        }
         let mut totals = map.writes.totals();
         let bytes = totals.1.checked_add(len)?;
         if totals.0 >= MAX_PENDING || bytes > MAX_PENDING_BYTES {
@@ -137,7 +153,7 @@ mod tests {
 
     use super::{MutationMap, Slot, MAX_PENDING, MAX_PENDING_BYTES};
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn pending_writes_are_bounded_by_count_and_by_bytes() {
         let map = Arc::<MutationMap>::default();
         let mut slots: Vec<_> = (0..MAX_PENDING)
@@ -160,6 +176,11 @@ mod tests {
 
     #[test]
     fn no_runtime_reserves_nothing() {
+        assert!(Slot::reserve(&Arc::default(), 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_current_thread_runtime_reserves_nothing() {
         assert!(Slot::reserve(&Arc::default(), 1).is_none());
     }
 }

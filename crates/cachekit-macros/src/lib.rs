@@ -352,15 +352,12 @@ fn extract_ok_type(ret: &ReturnType) -> syn::Result<Type> {
 ///   is then back for its full TTL. Do not use it for values that must not
 ///   outlive an invalidation elsewhere, such as authorization decisions.
 ///
-/// The runtime must keep running after the call returns. On a `current_thread`
-/// runtime that nothing drives, the write does not progress, and a `set`,
-/// `delete`, or backend or stale read of that key from another runtime waits
-/// until it does.
-///
 /// A client and its clones keep at most 64 writes and 16 MiB pending. Past
-/// either bound, and without an L1 (`no_l1()`, or no `l1` feature), without a
-/// tokio runtime, under `unsync` or on wasm32, the write stays on the caller's
-/// path as without the option. A failed background write is traced and removes
+/// either bound the write stays on the caller's path, as without the option. So
+/// it does on any runtime but a `multi_thread` tokio one, since nothing may
+/// drive a `current_thread` runtime after the call returns; without an L1 that
+/// holds the value (`no_l1()`, a zero `l1_capacity`, or no `l1` feature); under
+/// `unsync`; and on wasm32. A failed background write is traced and removes
 /// the L1 entry. The stale-while-revalidate refresh is unaffected.
 ///
 /// # Example

@@ -891,6 +891,8 @@ fn build_arm(
     // retries. Write-behind needs an L1; its cold misses use only fresh keys.
     let builder = CacheKit::builder().backend(backend);
     let cache = if miss.l1 { builder } else { builder.no_l1() }.build()?;
+    // `main` drives its current_thread runtime for the whole run.
+    cache.__assume_driven_runtime();
     Ok(Arm {
         kind,
         slot,

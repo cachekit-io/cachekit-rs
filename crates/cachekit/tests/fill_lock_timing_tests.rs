@@ -73,6 +73,7 @@ struct State {
 struct Timed {
     state: Arc<Mutex<State>>,
     unlock_ms: u64,
+    set_ms: u64,
     set_fails: bool,
     /// GETs after this many hang for 30 s.
     hang_after_gets: Option<u32>,
@@ -90,6 +91,7 @@ impl Timed {
         Self {
             state: Arc::default(),
             unlock_ms: UNLOCK,
+            set_ms: SET,
             set_fails: false,
             hang_after_gets: None,
             instant: false,
@@ -107,6 +109,15 @@ impl Timed {
 
     fn client(&self) -> CacheKit {
         self.builder().build().expect("client builds")
+    }
+
+    /// [`Self::client`], vouching that the test keeps driving its runtime: the
+    /// paused clock needs a current_thread one, where a write-behind fill
+    /// otherwise stays inline.
+    fn driven(&self) -> CacheKit {
+        let cache = self.client();
+        cache.__assume_driven_runtime();
+        cache
     }
 
     fn builder(&self) -> CacheKitBuilder {
@@ -183,7 +194,7 @@ impl Backend for Timed {
         value: Vec<u8>,
         _ttl: Option<Duration>,
     ) -> Result<(), BackendError> {
-        self.leg("set", SET).await;
+        self.leg("set", self.set_ms).await;
         if self.set_fails {
             return Err(BackendError::permanent("set rejected"));
         }
@@ -1146,6 +1157,7 @@ async fn caller_wait<F: AsyncFn(&CacheKit) -> u64>(
     let cache = if l1 { builder } else { builder.no_l1() }
         .build()
         .expect("client builds");
+    cache.__assume_driven_runtime();
     let t0 = Instant::now();
     assert_eq!(call(&cache).await, id * 10);
     let wait = (since(t0), backend.ops_by(Instant::now()));
@@ -1223,6 +1235,7 @@ async fn secure_write_behind_saves_the_set_and_stores_ciphertext() {
         .expect("encryption configures")
         .build()
         .expect("client builds");
+    cache.__assume_driven_runtime();
     let t0 = Instant::now();
     assert_eq!(sealed(&cache, "plaintext").await.unwrap(), "plaintext");
     let inline = if DETACHED { 0 } else { SET + UNLOCK };
@@ -1248,7 +1261,7 @@ async fn write_behind_err_result_sends_no_set() {
         Err(CachekitError::Config(format!("origin {id} failed")))
     }
     let backend = Timed::new();
-    assert!(fail_behind(&backend.client(), 42).await.is_err());
+    assert!(fail_behind(&backend.driven(), 42).await.is_err());
     assert_eq!(backend.ops_by(Instant::now()), ["get", "lock", "unlock"]);
 }
 
@@ -1314,7 +1327,7 @@ mod behind {
     #[tokio::test(start_paused = true)]
     async fn local_follower_reads_l1_without_waiting_for_the_set() {
         let backend = Timed::new();
-        let cache = backend.client();
+        let cache = backend.driven();
         let t0 = Instant::now();
         let timed = async || (fill_behind(&cache, 50).await.unwrap(), since(t0));
         let follower = async {
@@ -1334,7 +1347,7 @@ mod behind {
     #[tokio::test(start_paused = true)]
     async fn a_remote_waiter_sees_the_fill_before_the_lock_frees() {
         let backend = Timed::new();
-        let (here, elsewhere) = (backend.client(), backend.client());
+        let (here, elsewhere) = (backend.driven(), backend.driven());
         let remote = async {
             tokio::time::sleep(ms(LOCK)).await;
             fill_behind(&elsewhere, 51).await.unwrap()
@@ -1349,7 +1362,7 @@ mod behind {
     async fn a_failed_background_set_leaves_no_l1_entry_and_unlocks() {
         let mut backend = Timed::new();
         backend.set_fails = true;
-        let cache = backend.client();
+        let cache = backend.driven();
         assert_eq!(fill_behind(&cache, 52).await.unwrap(), 520);
         assert_eq!(cache.l1_entry_count(), Some(1), "in L1 at return");
 
@@ -1367,7 +1380,7 @@ mod behind {
     async fn a_failed_background_set_spares_a_newer_l1_entry() {
         let mut backend = Timed::new();
         backend.set_fails = true;
-        let cache = backend.client();
+        let cache = backend.driven();
         assert_eq!(fill_behind(&cache, 53).await.unwrap(), 530);
         // A read that finds L2 holding a newer value backfills L1.
         let bytes = serialize_value(&InteropValue::from(7_u64)).unwrap();
@@ -1383,7 +1396,7 @@ mod behind {
     #[tokio::test(start_paused = true)]
     async fn a_later_delete_or_set_wins() {
         let backend = Timed::new();
-        let cache = backend.client();
+        let cache = backend.driven();
         for (id, deleter) in [(54, cache.clone()), (55, cache.clone())] {
             let by = if id == 54 { &cache } else { &deleter };
             assert_eq!(fill_behind(&cache, id).await.unwrap(), id * 10);
@@ -1406,7 +1419,7 @@ mod behind {
     #[tokio::test(start_paused = true)]
     async fn another_clients_delete_is_overtaken_by_the_pending_set() {
         let backend = Timed::new();
-        let (here, elsewhere) = (backend.client(), backend.client());
+        let (here, elsewhere) = (backend.driven(), backend.driven());
         assert_eq!(fill_behind(&here, 57).await.unwrap(), 570);
         elsewhere.delete(&fill_key(57)).await.unwrap();
         assert!(!backend.st().store.contains_key(&fill_key(57)));
@@ -1419,7 +1432,7 @@ mod behind {
     #[tokio::test(start_paused = true)]
     async fn a_full_queue_writes_on_the_callers_path() {
         let backend = Timed::new();
-        let cache = backend.client();
+        let cache = backend.driven();
         let t0 = Instant::now();
         let mut calls = tokio::task::JoinSet::new();
         for id in 100..165 {
@@ -1441,19 +1454,84 @@ mod behind {
         assert_eq!(since(t1), behind, "a drained queue takes writes again");
     }
 
-    /// The fill leaves L1 (capacity 0) while its SET is in flight. A re-miss
-    /// that locks with its first read has an unlock pending, and must not send
-    /// it before the SET lands.
+    /// A fill whose L1 entry expires while its SET is in flight. A re-miss that
+    /// locks with its first read has an unlock pending, and must not send it
+    /// before the SET lands. (L1 expires on the real clock, the SET on the
+    /// paused one.)
     #[tokio::test(start_paused = true)]
     async fn a_combined_re_miss_never_unlocks_before_the_set() {
+        #[cachekit(client = cache, ttl = 1, interop = "fill", namespace = "timing", write_behind = true)]
+        async fn brief(cache: &CacheKit, id: u64) -> Result<u64, CachekitError> {
+            BEHIND_RUNS.set(BEHIND_RUNS.get() + 1);
+            Ok(id * 10)
+        }
         let backend = Timed::combining();
-        let cache = backend.builder().l1_capacity(0).build().unwrap();
-        assert_eq!(fill_behind(&cache, 58).await.unwrap(), 580);
-        assert_eq!(fill_behind(&cache, 58).await.unwrap(), 580);
+        let cache = backend.driven();
+        assert_eq!(brief(&cache, 58).await.unwrap(), 580);
+        assert_eq!(backend.count(&["set"]), 0, "the SET is pending");
+        std::thread::sleep(ms(1_050));
+        assert_eq!(brief(&cache, 58).await.unwrap(), 580);
         assert_eq!(BEHIND_RUNS.get(), 1, "the re-miss reads the landed SET");
         let ops = backend.ops_by(Instant::now());
         assert_eq!(ops[..2], ["get_or_lock", "set"], "{ops:?}");
         assert!(ops[2..].contains(&"unlock"), "{ops:?}");
+    }
+
+    /// An L1 that keeps nothing cannot serve the fill meanwhile, so the SET
+    /// stays inline.
+    #[tokio::test(start_paused = true)]
+    async fn an_l1_that_drops_the_fill_writes_inline() {
+        let backend = Timed::new();
+        let cache = backend.builder().l1_capacity(0).build().unwrap();
+        cache.__assume_driven_runtime();
+        let t0 = Instant::now();
+        assert_eq!(fill_behind(&cache, 61).await.unwrap(), 610);
+        assert_eq!(since(t0), GET + LOCK + ORIGIN + SET);
+        assert!(backend.st().store.contains_key(&fill_key(61)));
+    }
+
+    /// Nothing may drive a current_thread runtime after the call, so its SET
+    /// stays inline, and a delete from another runtime never waits for it.
+    #[test]
+    fn an_idle_current_thread_runtime_never_blocks_a_later_delete() {
+        let backend = Timed::new();
+        let cache = backend.client();
+        let idle = current_thread();
+        idle.block_on(async { assert_eq!(fill_behind(&cache, 62).await.unwrap(), 620) });
+        assert!(backend.st().store.contains_key(&fill_key(62)), "inline SET");
+        delete_from_another_runtime(&cache, &backend, 62);
+        drop(idle);
+    }
+
+    /// A multi_thread runtime's workers drive the SET though nothing blocks on
+    /// the runtime any more, so a delete from another runtime waits for that
+    /// SET alone, and wins.
+    #[test]
+    fn an_idle_multi_thread_runtime_still_lands_the_set() {
+        let mut backend = Timed::new();
+        backend.set_ms = 1_000;
+        let cache = backend.client();
+        let idle = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime builds");
+        idle.block_on(async { assert_eq!(fill_behind(&cache, 63).await.unwrap(), 630) });
+        assert_eq!(backend.count(&["set"]), 0, "returned before the SET");
+        delete_from_another_runtime(&cache, &backend, 63);
+        assert_eq!(backend.count(&["set"]), 1, "the delete waited for the SET");
+        drop(idle);
+    }
+
+    fn delete_from_another_runtime(cache: &CacheKit, backend: &Timed, id: u64) {
+        current_thread().block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), cache.delete(&fill_key(id)))
+                .await
+                .expect("the delete must not wait on an idle runtime")
+                .unwrap();
+        });
+        assert!(!backend.st().store.contains_key(&fill_key(id)), "L2");
+        assert_eq!(cache.l1_entry_count(), Some(0), "L1");
     }
 
     /// The store's shorter bound still applies to the copy already in L1.
@@ -1462,7 +1540,7 @@ mod behind {
         for (fresh_for, kept) in [(Duration::ZERO, 0), (Duration::from_secs(9), 1)] {
             let mut backend = Timed::new();
             backend.fresh_for = Some(fresh_for);
-            let cache = backend.client();
+            let cache = backend.driven();
             assert_eq!(fill_behind(&cache, 59).await.unwrap(), 590);
             assert_eq!(cache.l1_entry_count(), Some(1));
             tokio::time::sleep(ms(SET + 1)).await;
@@ -1476,7 +1554,7 @@ mod behind {
     #[test]
     fn a_dropped_runtime_loses_the_fill_from_both_layers() {
         let backend = Timed::new();
-        let cache = backend.client();
+        let cache = backend.driven();
         current_thread().block_on(async {
             assert_eq!(fill_behind(&cache, 60).await.unwrap(), 600);
         });
