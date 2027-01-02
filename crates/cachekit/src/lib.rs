@@ -150,6 +150,26 @@ pub mod encryption;
 #[cfg(feature = "l1")]
 pub mod l1;
 
+#[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
+mod write_behind;
+
+// The tests use `#[cachekit]`, whose expansion names this crate by path. `pub`,
+// because the prelude re-exports the macro of the same name.
+#[cfg(all(
+    test,
+    feature = "macros",
+    feature = "reliability",
+    not(target_arch = "wasm32")
+))]
+pub extern crate self as cachekit;
+#[cfg(all(
+    test,
+    feature = "macros",
+    feature = "reliability",
+    not(target_arch = "wasm32")
+))]
+mod write_behind_tests;
+
 /// Reliability tier: retry with backoff + jitter, circuit breaker.
 #[cfg(all(feature = "reliability", not(target_arch = "wasm32")))]
 pub mod reliability;

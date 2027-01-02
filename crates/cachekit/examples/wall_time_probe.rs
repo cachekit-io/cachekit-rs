@@ -50,6 +50,14 @@
 //! unlock request stops the run. Both slots are paced at the lock-on budget,
 //! so the arms differ only by the attribute.
 //!
+//! `--macro-write-behind off,on` sets whether slot A's and slot B's cold miss
+//! returns before its PUT lands (`write_behind = true`, labelled
+//! `macro-cold-miss-behind`; default `off,off`). Write-behind needs an L1, so
+//! once either slot is on, both slots' clients get one; every key is fresh, so
+//! no call is an L1 hit, and the probe runs on a multi_thread runtime, the only
+//! kind a write goes behind on. The PUT and unlock are waited for off the clock, and a
+//! macro row's `l2_visible_ms` is when the PUT completed, from the call's start.
+//!
 //! `--versions A,B --override-worker NAME` compares two server versions instead
 //! of two clients. It needs `--arms transport,transport`: each slot's requests
 //! carry a `Cloudflare-Workers-Version-Overrides` header naming that slot's
@@ -110,6 +118,7 @@ const MACRO_REQUESTS: usize = 5;
 /// a margin. It must send no lock or unlock request at all.
 const MACRO_UNLOCKED_REQUESTS: usize = 3;
 const MACRO_UNLOCKED_LABEL: &str = "macro-cold-miss-unlocked";
+const MACRO_BEHIND_LABEL: &str = "macro-cold-miss-behind";
 /// How long `--hold-lock`'s second client holds its lock: past the one call it
 /// blocks, and short enough to lapse on its own if the release fails.
 const HOLD_LOCK_MS: u64 = 10_000;
@@ -160,6 +169,8 @@ struct Args {
     macro_cold_miss: bool,
     /// Whether slot A's and slot B's cold miss takes the distributed lock.
     macro_locks: [bool; 2],
+    /// Whether slot A's and slot B's cold miss is write-behind.
+    macro_behind: [bool; 2],
     hold_lock: bool,
     /// Slot A's and slot B's Worker version ids, with `override_worker`.
     versions: Option<[String; 2]>,
@@ -173,12 +184,13 @@ struct Args {
 const USAGE: &str = "usage: wall_time_probe --run ID --phase NAME --out FILE --ledger FILE \
 [--env dev] [--key-prefix P] [--arms sdk,sdk|sdk,transport|transport,transport] \
 [--samples N per arm] [--block N] [--gap-ms MS] [--fresh-conn] [--concurrency C] \
-[--ops put,get,head,delete | --macro-cold-miss [--macro-lock on|off,on|off] [--hold-lock]] \
+[--ops put,get,head,delete | --macro-cold-miss [--macro-lock on|off,on|off] \
+[--macro-write-behind on|off,on|off] [--hold-lock]] \
 [--size BYTES] [--ttl-s S] [--max-per-min N] [--max-ops N] \
 [--versions A_ID,B_ID --override-worker NAME]
 env: CACHEKIT_API_KEY, CACHEKIT_API_URL";
 
-const VALUE_FLAGS: [&str; 19] = [
+const VALUE_FLAGS: [&str; 20] = [
     "run",
     "env",
     "phase",
@@ -192,6 +204,7 @@ const VALUE_FLAGS: [&str; 19] = [
     "concurrency",
     "ops",
     "macro-lock",
+    "macro-write-behind",
     "size",
     "ttl-s",
     "max-per-min",
@@ -258,19 +271,23 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             _ => Err(format!("unknown op {s:?}")),
         })
         .collect::<Result<_, _>>()?;
-    let locks: Vec<bool> = kv
-        .get("macro-lock")
-        .unwrap_or(&"on,on")
-        .split(',')
-        .map(|s| match s {
-            "on" => Ok(true),
-            "off" => Ok(false),
-            _ => Err(format!("--macro-lock: not on or off: {s:?}")),
-        })
-        .collect::<Result<_, _>>()?;
-    let [lock_a, lock_b] = locks[..] else {
-        return Err("--macro-lock takes exactly two values, A,B".into());
+    let on_off = |k: &str, default: &str| -> Result<[bool; 2], String> {
+        let values: Vec<bool> = kv
+            .get(k)
+            .map_or(default, |v| *v)
+            .split(',')
+            .map(|s| match s {
+                "on" => Ok(true),
+                "off" => Ok(false),
+                _ => Err(format!("--{k}: not on or off: {s:?}")),
+            })
+            .collect::<Result<_, _>>()?;
+        values
+            .try_into()
+            .map_err(|_| format!("--{k} takes exactly two values, A,B"))
     };
+    let macro_locks = on_off("macro-lock", "on,on")?;
+    let macro_behind = on_off("macro-write-behind", "off,off")?;
     let versions = match kv.get("versions") {
         None => None,
         Some(v) => match v.split(',').collect::<Vec<_>>()[..] {
@@ -299,7 +316,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         concurrency: num("concurrency", 1)?,
         ops,
         macro_cold_miss: flags.contains("macro-cold-miss"),
-        macro_locks: [lock_a, lock_b],
+        macro_locks,
+        macro_behind,
         hold_lock: flags.contains("hold-lock"),
         versions,
         override_worker: kv.get("override-worker").map(|v| (*v).to_owned()),
@@ -351,6 +369,18 @@ fn validate(a: &Args) -> Result<(), String> {
     }
     if a.macro_locks != [true, true] && !a.macro_cold_miss {
         return Err("--macro-lock selects a cold miss's lock; add --macro-cold-miss".into());
+    }
+    if a.macro_behind != [false, false] && !a.macro_cold_miss {
+        return Err(
+            "--macro-write-behind selects a cold miss's write; add --macro-cold-miss".into(),
+        );
+    }
+    if a.macro_behind != [false, false] && !cfg!(feature = "l1") {
+        // Without an L1 the write stays inline and the row would be mislabelled.
+        return Err("--macro-write-behind needs a build with the l1 feature".into());
+    }
+    if a.macro_behind != [false, false] && a.macro_locks != [true, true] {
+        return Err("--macro-write-behind needs the lock on in both slots".into());
     }
     if a.hold_lock && !a.macro_locks[0] {
         // The held lock meets slot A's first call, which must take the lock.
@@ -662,6 +692,8 @@ type Part = (&'static str, Option<u16>);
 struct Recorded {
     inner: CachekitIO,
     parts: Mutex<Vec<(Part, Option<String>)>>,
+    /// When the last successful PUT completed.
+    put_done: Mutex<Option<Instant>>,
 }
 
 impl Recorded {
@@ -677,17 +709,19 @@ impl Recorded {
             .push(entry);
     }
 
-    /// `#[cachekit]` unlocks a stored fill after the call returns. Wait for
-    /// a granted LOCK's UNLOCK, so it is judged with its own call; one not
-    /// seen within `limit` is recorded as a failed request, never skipped.
-    async fn settle_unlock(&self, limit: Duration) {
+    /// `#[cachekit]` unlocks a stored fill after the call returns, and a
+    /// write-behind call (`behind`) sends its PUT then too, lease or no lease.
+    /// Wait for that PUT and for a granted LOCK's UNLOCK, so each is judged
+    /// with its own call; one not seen within `limit` is recorded as a failed
+    /// request, never skipped.
+    async fn settle(&self, behind: bool, limit: Duration) {
         let deadline = Instant::now() + limit;
-        while self.awaiting_unlock() {
+        while let Some(method) = self.awaiting(behind) {
             if Instant::now() >= deadline {
                 self.note::<bool>(
-                    "UNLOCK",
+                    method,
                     &Err(BackendError::timeout(format!(
-                        "unlock not seen within {} ms",
+                        "{method} not seen within {} ms",
                         limit.as_millis()
                     ))),
                     |_| 200,
@@ -698,7 +732,7 @@ impl Recorded {
         }
     }
 
-    fn awaiting_unlock(&self) -> bool {
+    fn awaiting(&self, behind: bool) -> Option<&'static str> {
         let parts = self
             .parts
             .lock()
@@ -707,7 +741,10 @@ impl Recorded {
         let granted = parts
             .iter()
             .any(|((method, status), _)| *method == "LOCK" && *status == Some(200));
-        granted && !sent("UNLOCK")
+        if behind && !sent("PUT") {
+            return Some("PUT");
+        }
+        (granted && !sent("UNLOCK")).then_some("UNLOCK")
     }
 
     fn drain(&self) -> Vec<(Part, Option<String>)> {
@@ -737,6 +774,12 @@ impl Backend for Recorded {
         ttl: Option<Duration>,
     ) -> Result<(), BackendError> {
         let r = self.inner.set(key, value, ttl).await;
+        if r.is_ok() {
+            *self
+                .put_done
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+        }
         self.note("PUT", &r, |()| 200);
         r
     }
@@ -792,8 +835,18 @@ struct Arm {
     cache: CacheKit,
     wire: Option<Arc<Transport>>,
     recorded: Option<Arc<Recorded>>,
-    /// Whether this arm's cold miss takes the distributed fill lock.
-    distributed_lock: bool,
+    miss: ColdMiss,
+}
+
+/// Which `#[cachekit]` cold miss an arm times, and on which client.
+#[derive(Clone, Copy)]
+struct ColdMiss {
+    /// It takes the distributed fill lock.
+    lock: bool,
+    /// It returns before its PUT lands.
+    behind: bool,
+    /// The client has an L1: both arms, when either is write-behind.
+    l1: bool,
 }
 
 /// `record` wraps the sdk arm's backend in [`Recorded`]; only the macro
@@ -806,7 +859,7 @@ fn build_arm(
     api_url: &str,
     record: bool,
     version: Option<(&str, &str)>,
-    distributed_lock: bool,
+    miss: ColdMiss,
 ) -> Result<Arm, CachekitError> {
     let (mut wire, mut recorded) = (None, None);
     let backend: cachekit::SharedBackend = match kind {
@@ -820,6 +873,7 @@ fn build_arm(
                 let r = Arc::new(Recorded {
                     inner: io,
                     parts: Mutex::new(Vec::new()),
+                    put_done: Mutex::new(None),
                 });
                 recorded = Some(r.clone());
                 r
@@ -834,8 +888,10 @@ fn build_arm(
             t
         }
     };
-    // No L1, so every call reaches the network; no reliability, so nothing retries.
-    let cache = CacheKit::builder().backend(backend).no_l1().build()?;
+    // No L1, so every call reaches the network; no reliability, so nothing
+    // retries. Write-behind needs an L1; its cold misses use only fresh keys.
+    let builder = CacheKit::builder().backend(backend);
+    let cache = if miss.l1 { builder } else { builder.no_l1() }.build()?;
     Ok(Arm {
         kind,
         slot,
@@ -843,7 +899,7 @@ fn build_arm(
         cache,
         wire,
         recorded,
-        distributed_lock,
+        miss,
     })
 }
 
@@ -869,6 +925,18 @@ async fn cold_miss_unlocked(cache: &CacheKit, id: String) -> Result<String, Cach
     Ok(id)
 }
 
+/// [`cold_miss`] returning before its PUT lands; the same key.
+#[cachekit::cachekit(
+    client = cache,
+    ttl = 900,
+    interop = "cold-miss",
+    namespace = "wall-time-probe",
+    write_behind = true
+)]
+async fn cold_miss_behind(cache: &CacheKit, id: String) -> Result<String, CachekitError> {
+    Ok(id)
+}
+
 // ── Measurement ──────────────────────────────────────────────────────────────
 
 /// One request as timed by the client.
@@ -885,6 +953,8 @@ struct Timed {
     exchange: Option<Exchange>,
     /// Each request a macro call sent, when the arm records them.
     parts: Vec<Part>,
+    /// A macro call's PUT completion, from the call's start.
+    l2_visible: Option<Duration>,
 }
 
 /// Established TCP sockets of this process to port 443, by inode.
@@ -973,6 +1043,7 @@ async fn timed_op(arm: &Arm, op: Op, key: &str, value: &str, ttl: Duration, seri
         resolves,
         exchange: arm.wire.as_ref().and_then(|w| w.take(op.method(), key)),
         parts: Vec::new(),
+        l2_visible: None,
     }
 }
 
@@ -984,18 +1055,25 @@ async fn timed_cold_miss(arm: &Arm, id: &str) -> Timed {
     let before = tls_sockets();
     let started = iso_now();
     let t0 = Instant::now();
-    let called = if arm.distributed_lock {
-        cold_miss(&arm.cache, id.to_owned()).await
-    } else {
-        cold_miss_unlocked(&arm.cache, id.to_owned()).await
+    let called = match arm.miss {
+        ColdMiss { behind: true, .. } => cold_miss_behind(&arm.cache, id.to_owned()).await,
+        ColdMiss { lock: true, .. } => cold_miss(&arm.cache, id.to_owned()).await,
+        _ => cold_miss_unlocked(&arm.cache, id.to_owned()).await,
     }
     .map(|_| None);
     let total = t0.elapsed();
     let ended = iso_now();
     let after = tls_sockets();
     if let Some(r) = &arm.recorded {
-        r.settle_unlock(Duration::from_secs(10)).await;
+        r.settle(arm.miss.behind, Duration::from_secs(10)).await;
     }
+    let l2_visible = arm.recorded.as_ref().and_then(|r| {
+        r.put_done
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(|at| at - t0)
+    });
     let recorded = arm.recorded.as_ref().map(|r| r.drain()).unwrap_or_default();
     // Report the first failed request; `Sink::row` judges every one of them.
     let outcome = match recorded.iter().find_map(|(_, err)| err.clone()) {
@@ -1003,10 +1081,10 @@ async fn timed_cold_miss(arm: &Arm, id: &str) -> Timed {
         None => called.map_err(|e| e.to_string()),
     };
     Timed {
-        op: if arm.distributed_lock {
-            "macro-cold-miss"
-        } else {
-            MACRO_UNLOCKED_LABEL
+        op: match arm.miss {
+            ColdMiss { behind: true, .. } => MACRO_BEHIND_LABEL,
+            ColdMiss { lock: true, .. } => "macro-cold-miss",
+            _ => MACRO_UNLOCKED_LABEL,
         },
         method: "CALL",
         key: macro_key(id).unwrap_or_default(),
@@ -1018,6 +1096,7 @@ async fn timed_cold_miss(arm: &Arm, id: &str) -> Timed {
         resolves: None,
         exchange: None,
         parts: recorded.into_iter().map(|(p, _)| p).collect(),
+        l2_visible,
     }
 }
 
@@ -1140,6 +1219,7 @@ impl Sink {
             "loadavg": self.loadavg,
         });
         // Set apart from the literal above, which is at json!'s recursion limit.
+        row["l2_visible_ms"] = json!(t.l2_visible.map(ms));
         row["version_override"] = json!(arm.version);
         row["served_version"] = json!(ex.and_then(|e| e.headers.get(SERVED_VERSION)));
         writeln!(self.out, "{row}").map_err(|e| Stop::Fault(format!("out: {e}")))?;
@@ -1301,13 +1381,17 @@ async fn schedule(sink: &mut Sink, api_key: &str, api_url: &str) -> Result<(), S
     let slots = ["A", "B"];
     let versions = a.versions.clone();
     let worker = a.override_worker.clone();
-    let locks = a.macro_locks;
+    let misses = [0, 1].map(|i| ColdMiss {
+        lock: a.macro_locks[i],
+        behind: a.macro_behind[i],
+        l1: a.macro_behind != [false, false],
+    });
     let build = |i: usize| {
         let version = worker
             .as_deref()
             .zip(versions.as_ref().map(|v| v[i].as_str()));
         build_arm(
-            arms[i], slots[i], api_key, api_url, macro_mode, version, locks[i],
+            arms[i], slots[i], api_key, api_url, macro_mode, version, misses[i],
         )
         .map(Arc::new)
         .map_err(|e| Stop::Fault(e.to_string()))
@@ -1463,6 +1547,7 @@ async fn schedule(sink: &mut Sink, api_key: &str, api_url: &str) -> Result<(), S
                     resolves: None,
                     exchange,
                     parts: Vec::new(),
+                    l2_visible: None,
                 };
                 sink.row(&pool[i], b, block, &t, None)?;
             }
@@ -1528,10 +1613,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
+    // Write-behind goes behind only on a multi_thread runtime. Every other
+    // regime keeps the current_thread one its earlier runs were measured on.
+    let mut builder = if args.macro_behind == [false, false] {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let rt = match builder.enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
             eprintln!("wall_time_probe: tokio runtime: {e}");
@@ -1578,6 +1667,17 @@ mod tests {
         let base = ["--run", "R", "--phase", "p", "--out", "o", "--ledger", "l"];
         let argv: Vec<String> = base.iter().chain(extra).map(|s| (*s).to_owned()).collect();
         parse_args(&argv)
+    }
+
+    #[cfg(feature = "l1")]
+    #[test]
+    fn macro_write_behind_sets_each_slot_and_refuses_misuse() {
+        assert_eq!(args(&[]).expect("valid").macro_behind, [false, false]);
+        let on = ["--macro-cold-miss", "--macro-write-behind", "off,on"];
+        assert_eq!(args(&on).expect("valid").macro_behind, [false, true]);
+        assert!(args(&on[1..]).unwrap_err().contains("--macro-cold-miss"));
+        let unlocked = [&on[..], &["--macro-lock", "on,off"]].concat();
+        assert!(args(&unlocked).unwrap_err().contains("lock on"));
     }
 
     #[test]
