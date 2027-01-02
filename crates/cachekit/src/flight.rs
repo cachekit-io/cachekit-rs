@@ -397,6 +397,8 @@ impl MutationState {
 #[derive(Default)]
 pub(crate) struct MutationMap {
     entries: Mutex<MutationEntries>,
+    /// The write-behind fills in flight across the clients sharing this map.
+    pub(crate) writes: crate::write_behind::PendingWrites,
 }
 
 #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]

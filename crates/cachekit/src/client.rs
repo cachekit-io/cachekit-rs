@@ -290,10 +290,6 @@ pub struct CacheKit {
     #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
     mutations: SharedMutations,
 
-    /// Bounds the writes `#[cachekit(write_behind = true)]` leaves pending.
-    #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
-    writes: crate::write_behind::WriteQueue,
-
     #[cfg(feature = "l1")]
     pub(crate) l1: Option<crate::l1::L1Cache>,
 
@@ -1141,7 +1137,7 @@ impl CacheKit {
         }
         let slot = mutation
             .as_ref()
-            .and_then(|_| self.writes.reserve(bytes.len()));
+            .and_then(|_| crate::write_behind::Slot::reserve(&self.mutations, bytes.len()));
         let (bytes, l1_bytes) = self.share_with_l1(bytes);
 
         let mutation = match (slot, mutation) {
@@ -2390,9 +2386,6 @@ impl CacheKitBuilder {
 
             #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
             mutations: SharedMutations::default(),
-
-            #[cfg(all(feature = "l1", not(feature = "unsync"), not(target_arch = "wasm32")))]
-            writes: crate::write_behind::WriteQueue::default(),
 
             #[cfg(feature = "l1")]
             l1,

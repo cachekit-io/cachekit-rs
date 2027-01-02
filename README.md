@@ -502,6 +502,8 @@ async fn lookup(cache: &CacheKit, term: String) -> Result<Hits, CachekitError> {
   backend holding the value when the call returns.
 - **Same client.** A `set()` or `delete()` of the key through this client or a
   clone waits for the pending write, runs after it, and wins in both layers.
+  The exception is a write that timed out: the client stops waiting for it, but
+  the backend may still apply it later, as with any timed-out `set()`.
 - **Failures.** A failed write is never returned. It removes the value from L1,
   and is an `op=set` event with `error_kind` under the `tracing` feature.
 - **Bound.** A client and its clones keep at most 64 writes and 16 MiB pending.

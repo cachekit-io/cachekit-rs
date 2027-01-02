@@ -7,15 +7,14 @@
 //! waits for the write and runs after it. It holds no in-process flight:
 //! same-key local followers read the value from L1 at once.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client::CacheKit;
-use crate::flight::{MutationGuard, SingleFlight};
+use crate::flight::{MutationGuard, MutationMap, SingleFlight};
 
 /// Most writes one client and its clones keep pending (cachekit-py's bound).
 const MAX_PENDING: usize = 64;
@@ -23,42 +22,52 @@ const MAX_PENDING: usize = 64;
 /// Most payload bytes those writes hold (cachekit-py's bound).
 const MAX_PENDING_BYTES: usize = 16 * 1024 * 1024;
 
-/// The bound on a client's pending writes, shared by its clones. A write that
-/// does not fit never waits for room: it goes out on the caller's path.
-#[derive(Clone)]
-pub(crate) struct WriteQueue {
-    entries: Arc<Semaphore>,
-    bytes: Arc<Semaphore>,
-}
+/// A client's pending writes, `(count, bytes)`. Lives in the [`MutationMap`]
+/// its clones share, so a client that never opts in pays no allocation and no
+/// field for it. A write that does not fit never waits for room: it goes out on
+/// the caller's path.
+#[derive(Default)]
+pub(crate) struct PendingWrites(Mutex<(usize, usize)>);
 
-impl Default for WriteQueue {
-    fn default() -> Self {
-        Self {
-            entries: Arc::new(Semaphore::new(MAX_PENDING)),
-            bytes: Arc::new(Semaphore::new(MAX_PENDING_BYTES)),
-        }
+impl PendingWrites {
+    fn totals(&self) -> MutexGuard<'_, (usize, usize)> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-impl WriteQueue {
-    /// Room for a write of `len` bytes and the runtime to send it on, or
-    /// `None` when the queue is full or there is no tokio runtime.
-    pub(crate) fn reserve(&self, len: usize) -> Option<Slot> {
+/// A write's place among the [`PendingWrites`], given back on drop, and the
+/// runtime to send it on.
+pub(crate) struct Slot {
+    map: Arc<MutationMap>,
+    len: usize,
+    runtime: Handle,
+}
+
+impl Slot {
+    /// Room for a write of `len` bytes, or `None` when either bound is reached
+    /// or there is no tokio runtime.
+    pub(crate) fn reserve(map: &Arc<MutationMap>, len: usize) -> Option<Self> {
         let runtime = Handle::try_current().ok()?;
-        let len = u32::try_from(len).ok()?;
-        Some(Slot {
+        let mut totals = map.writes.totals();
+        let bytes = totals.1.checked_add(len)?;
+        if totals.0 >= MAX_PENDING || bytes > MAX_PENDING_BYTES {
+            return None;
+        }
+        *totals = (totals.0 + 1, bytes);
+        Some(Self {
+            map: Arc::clone(map),
+            len,
             runtime,
-            _entry: Arc::clone(&self.entries).try_acquire_owned().ok()?,
-            _bytes: Arc::clone(&self.bytes).try_acquire_many_owned(len).ok()?,
         })
     }
 }
 
-/// A reserved place in the [`WriteQueue`], given back on drop.
-pub(crate) struct Slot {
-    runtime: Handle,
-    _entry: OwnedSemaphorePermit,
-    _bytes: OwnedSemaphorePermit,
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut totals = self.map.writes.totals();
+        totals.0 -= 1;
+        totals.1 -= self.len;
+    }
 }
 
 /// A fill that is in L1 and not yet known to be in L2. Dropped unlanded (the
@@ -70,7 +79,7 @@ struct Unlanded {
     full_key: String,
     landed: bool,
     _mutation: MutationGuard,
-    _slot: (OwnedSemaphorePermit, OwnedSemaphorePermit),
+    _slot: Slot,
 }
 
 impl Drop for Unlanded {
@@ -92,13 +101,14 @@ pub(crate) fn spawn(
     slot: Slot,
     flight: SingleFlight,
 ) {
+    let runtime = slot.runtime.clone();
     let unlock = flight.detach(Some(mutation.snapshot().0));
     let mut fill = Unlanded {
         client: client.clone(),
         full_key,
         landed: false,
         _mutation: mutation,
-        _slot: (slot._entry, slot._bytes),
+        _slot: slot,
     };
     let task = async move {
         match fill
@@ -118,33 +128,38 @@ pub(crate) fn spawn(
     // Keep the caller's span, so a failed write traces under it.
     #[cfg(feature = "tracing")]
     let task = tracing::Instrument::instrument(task, tracing::Span::current());
-    drop(slot.runtime.spawn(task));
+    drop(runtime.spawn(task));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{WriteQueue, MAX_PENDING, MAX_PENDING_BYTES};
+    use std::sync::Arc;
+
+    use super::{MutationMap, Slot, MAX_PENDING, MAX_PENDING_BYTES};
 
     #[tokio::test]
-    async fn the_queue_is_bounded_by_entries_and_by_bytes() {
-        let queue = WriteQueue::default();
-        let mut slots: Vec<_> = (0..MAX_PENDING).map_while(|_| queue.reserve(1)).collect();
+    async fn pending_writes_are_bounded_by_count_and_by_bytes() {
+        let map = Arc::<MutationMap>::default();
+        let mut slots: Vec<_> = (0..MAX_PENDING)
+            .map_while(|_| Slot::reserve(&map, 1))
+            .collect();
         assert_eq!(slots.len(), MAX_PENDING);
-        assert!(queue.clone().reserve(1).is_none(), "clones share the bound");
+        assert!(Slot::reserve(&map, 1).is_none());
         slots.pop();
-        assert!(queue.reserve(1).is_some(), "a dropped slot frees its place");
+        assert!(Slot::reserve(&map, 1).is_some(), "a dropped slot frees up");
         drop(slots);
 
-        let big = queue.reserve(MAX_PENDING_BYTES - 1).unwrap();
-        assert!(queue.reserve(2).is_none());
-        assert!(queue.reserve(1).is_some());
+        let big = Slot::reserve(&map, MAX_PENDING_BYTES - 1).unwrap();
+        assert!(Slot::reserve(&map, 2).is_none());
+        assert!(Slot::reserve(&map, 1).is_some());
         drop(big);
-        assert!(queue.reserve(MAX_PENDING_BYTES + 1).is_none());
-        assert!(queue.reserve(MAX_PENDING_BYTES).is_some());
+        assert!(Slot::reserve(&map, MAX_PENDING_BYTES + 1).is_none());
+        assert!(Slot::reserve(&map, MAX_PENDING_BYTES).is_some());
+        assert_eq!(*map.writes.totals(), (0, 0));
     }
 
     #[test]
     fn no_runtime_reserves_nothing() {
-        assert!(WriteQueue::default().reserve(1).is_none());
+        assert!(Slot::reserve(&Arc::default(), 1).is_none());
     }
 }

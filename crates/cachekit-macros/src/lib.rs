@@ -345,7 +345,9 @@ fn extract_ok_type(ret: &ReturnType) -> syn::Result<Type> {
 /// - **Loss**: a write still in flight when the tokio runtime shuts down is
 ///   lost, and the next call recomputes.
 /// - **Invalidation**: a `delete` or `set` through this client or a clone
-///   waits for the pending write and wins. One from **another process**, or
+///   waits for the pending write and wins, unless that write timed out: the
+///   backend may still apply a timed-out write later, as with any `set`. One
+///   from **another process**, or
 ///   another separately built client, can be overtaken by it, and the old value
 ///   is then back for its full TTL. Do not use it for values that must not
 ///   outlive an invalidation elsewhere, such as authorization decisions.

@@ -374,6 +374,10 @@ fn validate(a: &Args) -> Result<(), String> {
             "--macro-write-behind selects a cold miss's write; add --macro-cold-miss".into(),
         );
     }
+    if a.macro_behind != [false, false] && !cfg!(feature = "l1") {
+        // Without an L1 the write stays inline and the row would be mislabelled.
+        return Err("--macro-write-behind needs a build with the l1 feature".into());
+    }
     if a.macro_behind != [false, false] && a.macro_locks != [true, true] {
         return Err("--macro-write-behind needs the lock on in both slots".into());
     }
@@ -704,17 +708,19 @@ impl Recorded {
             .push(entry);
     }
 
-    /// `#[cachekit]` unlocks a stored fill after the call returns. Wait for
-    /// a granted LOCK's UNLOCK, so it is judged with its own call; one not
-    /// seen within `limit` is recorded as a failed request, never skipped.
-    async fn settle_unlock(&self, limit: Duration) {
+    /// `#[cachekit]` unlocks a stored fill after the call returns, and a
+    /// write-behind call (`behind`) sends its PUT then too, lease or no lease.
+    /// Wait for that PUT and for a granted LOCK's UNLOCK, so each is judged
+    /// with its own call; one not seen within `limit` is recorded as a failed
+    /// request, never skipped.
+    async fn settle(&self, behind: bool, limit: Duration) {
         let deadline = Instant::now() + limit;
-        while self.awaiting_unlock() {
+        while let Some(method) = self.awaiting(behind) {
             if Instant::now() >= deadline {
                 self.note::<bool>(
-                    "UNLOCK",
+                    method,
                     &Err(BackendError::timeout(format!(
-                        "unlock not seen within {} ms",
+                        "{method} not seen within {} ms",
                         limit.as_millis()
                     ))),
                     |_| 200,
@@ -725,7 +731,7 @@ impl Recorded {
         }
     }
 
-    fn awaiting_unlock(&self) -> bool {
+    fn awaiting(&self, behind: bool) -> Option<&'static str> {
         let parts = self
             .parts
             .lock()
@@ -734,7 +740,10 @@ impl Recorded {
         let granted = parts
             .iter()
             .any(|((method, status), _)| *method == "LOCK" && *status == Some(200));
-        granted && !sent("UNLOCK")
+        if behind && !sent("PUT") {
+            return Some("PUT");
+        }
+        (granted && !sent("UNLOCK")).then_some("UNLOCK")
     }
 
     fn drain(&self) -> Vec<(Part, Option<String>)> {
@@ -1055,7 +1064,7 @@ async fn timed_cold_miss(arm: &Arm, id: &str) -> Timed {
     let ended = iso_now();
     let after = tls_sockets();
     if let Some(r) = &arm.recorded {
-        r.settle_unlock(Duration::from_secs(10)).await;
+        r.settle(arm.miss.behind, Duration::from_secs(10)).await;
     }
     let l2_visible = arm.recorded.as_ref().and_then(|r| {
         r.put_done
@@ -1655,6 +1664,7 @@ mod tests {
         parse_args(&argv)
     }
 
+    #[cfg(feature = "l1")]
     #[test]
     fn macro_write_behind_sets_each_slot_and_refuses_misuse() {
         assert_eq!(args(&[]).expect("valid").macro_behind, [false, false]);
