@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.15.0](https://github.com/cachekit-io/cachekit-rs/compare/cachekit-rs-v0.14.0...cachekit-rs-v0.15.0) (2027-01-02)
+
+
+### Features
+
+* **macros:** opt-in write_behind for #[cachekit] cold misses (LAB-7130) ([#247](https://github.com/cachekit-io/cachekit-rs/issues/247)) ([c104831](https://github.com/cachekit-io/cachekit-rs/commit/c104831b15e03e370a49ce53f2408b3cc3fa2ab6))
+
 ## [0.14.0](https://github.com/cachekit-io/cachekit-rs/compare/cachekit-rs-v0.13.1...cachekit-rs-v0.14.0) (2026-11-07)
 
 
